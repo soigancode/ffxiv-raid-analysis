@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ffxiv-raid-analysis"
+version = "0.1.0"
+description = "Local, evidence-based analysis of Final Fantasy XIV combat logs"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+raid-analysis = "raid_analysis.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"raid_analysis.reporting" = ["report.css", "report.js", "assets/*.png"]

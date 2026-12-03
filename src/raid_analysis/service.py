@@ -6,7 +6,6 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from functools import cached_property
 from itertools import groupby, pairwise
 from typing import Any, Protocol
 
@@ -15,8 +14,6 @@ from .cache import response_expiry
 from .mechanics.cast_context import CONTEXT_MS
 from .mechanics.encounter_knowledge import match_facts
 from .mechanics.packet_evidence import logged_duration_ms
-from .reporting.map_geometry import CastCheck, iter_disputed_casts
-from .reporting.time_format import elapsed_clock
 from .storage import StorageError, Store
 
 Record = dict[str, Any]
@@ -40,77 +37,12 @@ class ImportedPulls:
     fight_ids: tuple[int, ...]
 
 
-@dataclass(frozen=True)
-class _CastExample:
-    pull: int
-    at: int
-    control: str
-    check: CastCheck
-
-    @property
-    def evidence_rank(self) -> int:
-        if "cast_time" in self.check.position_sources:
-            return 0
-        if self.check.replay.disputed:
-            return 1
-        return 2 if self.check.logged.disputed else 3
-
-
-@dataclass(frozen=True)
-class GeometryNotice:
-    summary: str
-    link_text: str
-    control: str
-    log_view: bool
-
-    def __str__(self) -> str:
-        return f"{self.summary} {self.link_text}"
-
-
 @dataclass
 class ReportReview:
     results: list[Record]
     unavailable: list[int]
     total_pulls: int
     report_start_ms: int | None = None
-
-    @cached_property
-    def disputed_casts(self) -> dict[tuple[int, int], list[_CastExample]]:
-        """Group all appearances of a cast, including comparison-only warnings."""
-        casts = defaultdict(list)
-        for result in self.results:
-            pull = result["pull"]
-            for index, finding in enumerate(result.get("radial_findings", [])):
-                for step, at, check in iter_disputed_casts(finding):
-                    control = f"map-{pull}-{index}-time-{step}"
-                    casts[pull, check.cast["event"]].append(_CastExample(pull, at, control, check))
-        return dict(casts)
-
-    def geometry_notice(self, preferred_pull: int | None = None) -> GeometryNotice | None:
-        if not self.disputed_casts:
-            return None
-        examples = [min(group, key=lambda e: e.evidence_rank) for group in self.disputed_casts.values()]
-        local = [e for e in examples if e.check.position_sources]
-        abilities = {e.check.cast["ability"] for group in self.disputed_casts.values()
-                     for e in group if e.check.comparison_disputed}
-        parts = []
-        if local:
-            count = len(local)
-            direct = sum("cast_time" in e.check.position_sources for e in local)
-            noun = "cast" if count == 1 else "casts"
-            parts.append(f"AoE position conflicts on {count} {noun} ({direct} with cast-time coordinates, "
-                         f"{count - direct} with estimates or earlier coordinates only).")
-        if abilities:
-            count = len(abilities)
-            noun = "ability" if count == 1 else "abilities"
-            parts.append(f"Cross-pull radius evidence conflicts for {count} {noun}.")
-        example = min(local or examples, key=lambda e: (e.pull != preferred_pull, e.pull, e.at, e.check.cast["event"]))
-        cast = example.check.cast
-        prompt = "Inspect" if local else "Inspect comparison evidence in"
-        detail = (f'{prompt} Pull {example.pull} at {elapsed_clock(example.at, precise=True)} · '
-                  f'{cast["name"]} (event {cast["event"]}).')
-        return GeometryNotice(" ".join(parts), detail, example.control,
-                              example.check.logged.disputed and not example.check.replay.disputed)
 
 
 def player_label(player_id: int | None, player_names: dict[int, str]) -> str:
@@ -303,25 +235,6 @@ def mechanic_timeline(result: Record) -> list[tuple[int, str, list[str]]]:
                     rows.append((removal["time_ms"], detail, removal["evidence"]))
                     seen.add(key)
     return sorted(rows, key=lambda row: row[0])
-
-
-def wipe_coverage(results: Iterable[Record]) -> str:
-    """Count each recorded wipe once, at the level of evidence its ending supports."""
-    counts: Counter[str] = Counter()
-    for result in results:
-        if result["outcome"] == "wipe":
-            finding = result.get("wipe_sequence")
-            counts[finding["kind"] if finding else "unresolved"] += 1
-    if not counts:
-        return ""
-    labels = {
-        "party_loss": "with a whole-party loss to one ability",
-        "linked_losses": "with linked deaths",
-        "wipe_call": "with a recorded wipe call",
-        "unresolved": "unresolved",
-    }
-    groups = [f"{counts[kind]} {label}" for kind, label in labels.items() if counts[kind]]
-    return " · ".join([f"Wipe evidence ({counts.total()})", *groups])
 
 
 def _metadata_digest(report: Record) -> str:

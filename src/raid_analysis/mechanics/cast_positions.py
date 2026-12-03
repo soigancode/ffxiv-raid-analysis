@@ -5,11 +5,19 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
+from .cast_context import Row
 from .radial_evidence import Position
 
 Record = dict[str, Any]
 # A sampling limit in milliseconds on each side, independent of the ability.
 STATIONARY_WINDOW_MS = 1000
+
+
+def interpolate_position(before: Record, after: Record, at: int) -> tuple[float, float]:
+    x, y = before["position"]
+    fraction = (at - before["time_ms"]) / (after["time_ms"] - before["time_ms"])
+    nx, ny = after["position"]
+    return x + fraction * (nx - x), y + fraction * (ny - y)
 
 
 @dataclass
@@ -87,3 +95,24 @@ def cast_positions(times: set[int], positions: dict[int, list[Position]], health
             if point is not None and (exact_refs or bracket_refs):
                 result[at].append(CastPosition(player, point, exact_refs, bracket_refs, live, bracket_live))
     return result
+
+
+def cast_snapshot_positions(rows: list[Row], positions: dict[int, list[Position]], casts: list[Record],
+                            health: dict[int, list[Record]], deaths: list[Record],
+                            paired_times: tuple[int, ...]) -> dict[int, list[CastPosition]]:
+    """Share one scan of original player positions across cast reach and paired-tower measurements."""
+    origins = defaultdict(set)
+    times = set(paired_times)
+    for cast in casts:
+        if cast["position"] is not None:
+            at = cast["time_ms"]
+            origins[cast["source"], cast["instance"], at].add(tuple(cast["position"]))
+            if cast["hit_players"] is not None or cast["hits"]:
+                times.add(at)
+    if not times:
+        return {}
+    lethal = {n for _, n, e in rows if e["type"] == "damage"
+              and (e.get("amount") or 0) > 0 and (e.get("overkill") or 0) > 0}
+    readings = cast_positions(times, positions, health, deaths, lethal)
+    return {c["event"]: readings[c["time_ms"]] for c in casts if c["position"] is not None
+            and c["time_ms"] in times and len(origins[c["source"], c["instance"], c["time_ms"]]) == 1}

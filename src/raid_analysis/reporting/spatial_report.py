@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 from html import escape
-from math import dist, floor, log10
+from math import dist
 
 from ..mechanics.cast_context import cast_waves, primary_casts
 from ..mechanics.packet_evidence import logged_duration_ms
@@ -13,13 +13,11 @@ from .cast_clearance import Clearance, cast_clearance
 from .contact_replay import ContactPoint, Point
 from .job_colours import PARTY_ROLE_ORDER, job_colour, job_role
 from .map_geometry import MapGeometry, OutcomeRegion, frame_events, mechanic_steps, selectable_cast_events
-from .map_health_report import consequence_row, delayed_consequences, health_cell, impact_sources, roster_outcomes
-from .map_hit_report import conflict_evidence, hit_readout, packet_markers
+from .map_parts import dead_player, diagram_shell, player_dot, scale_bar, step_control
+from .map_health_report import consequence_row, delayed_consequences, health_cell, roster_outcomes
+from .map_hit_report import hit_readout, packet_markers
 from .report_icon import job_label
 from .time_format import elapsed_clock
-
-_LIFE_EVIDENCE = {"resurrection": "resurrection recorded", "cast_started": "began casting",
-                  "positive_hp": "positive HP recorded", "later_death": "another death recorded"}
 
 
 def _clock(at: int) -> str:
@@ -74,12 +72,6 @@ def _contact_reading(contact: ContactPoint) -> str:
     return "Contact centre estimated along last known direction."
 
 
-def _player_dot(x: float, y: float, ending: bool) -> str:
-    centre = f'cx="{x:.2f}" cy="{y:.2f}"'
-    halo = f'<circle class="map-halo" {centre} r="8"/>' if ending else ""
-    return f'{halo}<circle class="map-dot" {centre} r="4.8"/>'
-
-
 def _conflict_square(centre: Point, basis: str, events: str) -> str:
     x, y = centre
     kind = "observed" if basis == "observed" else "estimate"
@@ -87,15 +79,6 @@ def _conflict_square(centre: Point, basis: str, events: str) -> str:
     return (f'<rect class="map-disputed-dot" data-kind="{kind}" data-basis="{basis}" data-cast-events="{events}" '
             f'x="{x - 6:.2f}" y="{y - 6:.2f}" width="12" height="12">'
             f'<title>{label} disagrees with cast hits (events {events})</title></rect>')
-
-
-def _position_source(sample: Record) -> str:
-    side = sample.get("resource_side")
-    kind = sample.get("event_type")
-    if not side or not kind:
-        return ""
-    tick = " tick" if sample.get("tick") else ""
-    return f" · {kind}{tick}, {side} coordinates"
 
 
 def _extent_label(footprint: Record) -> str:
@@ -143,15 +126,6 @@ def _cast_hits(casts: list[Record], names: dict[int, str], losses: dict[int, str
         recipients.append(label)
     count = sum(len(events) for events in packets.values())
     return f"{'' if complete else 'At least '}{count} {'hit' if count == 1 else 'hits'} on {', '.join(recipients)}."
-
-
-def _references_by_pull(refs: list[str]) -> str:
-    groups: dict[str, set[int]] = defaultdict(set)
-    for ref in refs:
-        pull, event = ref.rsplit("/event ", 1)
-        groups[pull].add(int(event))
-    return " · ".join(f"{pull} · {'event' if len(events) == 1 else 'events'} {', '.join(map(str, sorted(events)))}"
-                      for pull, events in groups.items())
 
 
 def _outcome_overlay(regions: list[OutcomeRegion], panel_id: str, viewport: tuple[float, float, float]) -> str:
@@ -342,7 +316,7 @@ class _Diagram:
         if sample["time_ms"] == at:
             square = _conflict_square(held, "observed", held_events)
             gap = self._gap_line(sample, frame, *held) if resolving else ""
-            return _player_dot(*held, resolving) + f'<g class="map-log-only">{gap}{square}</g>'
+            return player_dot(*held, resolving) + f'<g class="map-log-only">{gap}{square}</g>'
 
         following = next((p for p in frame.get("next_positions", []) if p["player"] == player), None)
         sources = self._sample_marks(sample, following, at, held_events)
@@ -368,7 +342,7 @@ class _Diagram:
                            f'about {offset:.0f} log units from this estimate to clear the fitted rims')
             refs = " ".join(str(e) for e in dodge.events)
             marker = (f'<g class="map-clearance-point" data-cast-events="{refs}"><title>{title}</title>'
-                      f'{_player_dot(dx, dy, resolving)}</g>')
+                      f'{player_dot(dx, dy, resolving)}</g>')
             sources += f'<line class="map-clearance-line" x1="{x:.2f}" y1="{y:.2f}" x2="{dx:.2f}" y2="{dy:.2f}"/>'
             if from_replay:
                 shared = marker
@@ -376,7 +350,7 @@ class _Diagram:
                 if replay_events and held != replayed:
                     sources += _conflict_square(held, "held", held_events)
                 sources += marker
-        normal = "" if replay_events else f'<g class="map-replay-only">{_player_dot(*replayed, resolving)}</g>'
+        normal = "" if replay_events else f'<g class="map-replay-only">{player_dot(*replayed, resolving)}</g>'
         return f'{normal}<g class="map-log-only">{sources}</g>{shared}'
 
     def _player(self, sample: Record, frame: Record, ending: set[int], panel_id: str) -> str:
@@ -392,7 +366,7 @@ class _Diagram:
         replayed = self.geometry.point(position) if position is not None else (x, y)
         dot = self._conflict_marker(sample, frame, replayed, resolved)
         if dot is None:
-            dot = _player_dot(x, y, resolved)
+            dot = player_dot(x, y, resolved)
             if resolved:
                 dot = self._gap_line(sample, frame, x, y) + dot
             if position is not None:
@@ -402,29 +376,10 @@ class _Diagram:
                 replay_title = escape(f"{player_label(player, self.names)} · {reading}")
                 dot = (f'<g class="map-log-only"><title>{escape(title)}</title>{dot}</g>'
                        f'<g class="map-replay-only" {attribute}><title>{replay_title}</title>'
-                       f'{_player_dot(*replayed, resolved)}</g>')
+                       f'{player_dot(*replayed, resolved)}</g>')
         return (f'<g id="{panel_id}-player-{int(player)}" class="map-player{state}" '
                 f'style="--job-colour:{job_colour(job)}" data-event="{int(sample["event"])}" '
                 f'data-player="{int(player)}" data-time-ms="{int(sample["time_ms"])}"><title>{escape(title)}</title>{dot}</g>')
-
-    def _dead_player(self, sample: Record, panel_id: str) -> str:
-        player = sample["player"]
-        job = self.jobs.get(player)
-        x, y = self.geometry.point(sample["position"])
-        if "zero_ms" in sample:
-            when = f"Dead · measured zero HP at {_clock(sample['zero_ms'])}"
-            evidence = f'data-zero-ms="{int(sample["zero_ms"])}" data-zero-event="{int(sample["zero_event"])}"'
-        else:
-            when = f"Dead · death recorded at {_clock(sample['death_ms'])}"
-            evidence = f'data-death-ms="{int(sample["death_ms"])}" data-death-event="{int(sample["death_event"])}"'
-        title = escape(f"{player_label(player, self.names)} · {job_label(job)} · {when}"
-                       f" · last sampled at {_clock(sample['time_ms'])}")
-        return (f'<g id="{panel_id}-player-{int(player)}" class="map-player dead" data-player="{int(player)}" '
-                f'style="--job-colour:{job_colour(job)}" data-event="{int(sample["event"])}" '
-                f'data-time-ms="{int(sample["time_ms"])}" {evidence} transform="translate({x:.2f} {y:.2f})">'
-                f'<title>{title}</title><path class="map-dead-cross" '
-                'd="M-3 -4.5 0 -1.5 3 -4.5 4.5 -3 1.5 0 4.5 3 3 4.5 0 1.5 -3 4.5 -4.5 3 -1.5 0 -4.5 -3Z"/>'
-                '</g>')
 
     def plot(self, frame: Record, ending: set[int], panel_id: str) -> str:
         title = f"Cast locations and player samples at {_clock(frame['time_ms'])}"
@@ -469,7 +424,8 @@ class _Diagram:
         # Keep the resolving carrier visible at shared coordinates until the reader
         # singles out another carrier through the roster.
         for sample in frame.get("dead_positions", []):
-            parts.append(self._dead_player(sample, panel_id))
+            parts.append(dead_player(sample, panel_id, self.geometry.point(sample["position"]),
+                                     player_label(sample["player"], self.names), self.jobs.get(sample["player"])))
         for sample in sorted(frame["players"], key=lambda s: s["player"] in ending):
             parts.append(self._player(sample, frame, ending, panel_id))
         parts.append(packet_markers(self.geometry, frame["time_ms"], panel_id, self.names, self.jobs))
@@ -478,15 +434,7 @@ class _Diagram:
         if radius is not None:
             parts.append(f'<circle class="map-front map-replay-only" cx="160" cy="160" r="{radius * self.geometry.scale:.2f}"/>')
 
-        # A scale in raw log units keeps the map independent of game-specific conversions.
-        target = 62 * unit / self.geometry.scale
-        decade = 10 ** floor(log10(target))
-        length = max(n * decade for n in (1, 2, 5) if n * decade <= target)
-        end = 8 + length * self.geometry.scale / unit
-        parts.append(f'<g transform="translate({x0:.4f} {y0:.4f}) scale({unit:.7f})">'
-                     f'<path class="map-scale" d="M8 316v-3H{end:.2f}v3"/>'
-                     f'<text class="map-scale-label" x="8" y="309">{length:g} log units</text>'
-                     '<text class="map-scale-label" x="312" y="313" text-anchor="end">Log X → · Y ↓</text></g></svg>')
+        parts.append(scale_bar(x0, y0, unit, self.geometry.scale) + "</svg>")
         return "".join(parts)
 
     def caption(self, frame: Record, ending: set[int], early: set[int]) -> tuple[str, str]:
@@ -706,11 +654,11 @@ class _Diagram:
             summaries.append(f'<p class="map-extent">{"".join(edge_notes)}</p>')
         return "".join(summaries)
 
-    def _roster(self, frame: Record, ending: set[int], panel_id: str) -> tuple[str, list[str], list[tuple[int, int, str]]]:
+    def _roster(self, frame: Record, ending: set[int], panel_id: str) -> tuple[str, list[str]]:
         at = frame["time_ms"]
         samples = {s["player"]: s for s in frame["players"]}
         dead_positions = {s["player"]: s for s in frame.get("dead_positions", [])}
-        zeros = {z["player"]: z for z in frame.get("zero_hp", [])}
+        zeros = {z["player"] for z in frame.get("zero_hp", [])}
         health = {s["player"]: s for s in (*frame.get("health_last_known", []), *frame.get("health", []))}
         following = {s["player"]: s for s in frame.get("next_positions", [])}
         cast_origins = selectable_cast_events(frame, self.anchor["event"], self.linked_events) & self.roster_hits.keys()
@@ -725,7 +673,6 @@ class _Diagram:
         roster = []
         notes = []
         missing = []
-        sources = []
         previous_role = None
         for player in self.party:
             carrier = self.carriers.get(player)
@@ -735,8 +682,7 @@ class _Diagram:
             role = job_role(job)
             death = next((d for d in reversed(self.deaths_by_player[player]) if d["time_ms"] <= at), None)
             dead = death is not None and (death["end_ms"] is None or at < death["end_ms"])
-            zero = zeros.get(player)
-            down = dead or zero is not None
+            down = dead or player in zeros
             job_state = f"{job_name} · Dead" if down else job_name
             resolving = player in ending and not down
             state = " ending" if resolving else ""
@@ -747,18 +693,9 @@ class _Diagram:
             label = (f'<span class="map-swatch" aria-hidden="true"></span>'
                      f'<span class="map-name">{escape(name)}</span> <small class="map-job">{escape(job_name)}</small>')
             status = "Dead" if down else self._roster_status(carrier, at)
-            if zero is not None:
-                sources.append((zero["time_ms"], zero["event"], f"{name} reached 0 HP"))
-            if death is not None:
-                sources.append((death["time_ms"], death["event"], f"{name} died"))
-                if not dead:
-                    detail = _LIFE_EVIDENCE[death["end_reason"]]
-                    sources.append((death["end_ms"], death["end_event"], f"{name} · {detail}"))
             sample = dead_positions.get(player) if down else samples.get(player)
             outcome = _outcome_description(self.outcome_regions[at], player)
             if sample is not None:
-                sources.append((sample["time_ms"], sample["event"],
-                                f"{name} · position {tuple(sample['position'])}{_position_source(sample)}"))
                 if down:
                     description = f"Locate {name} · {job_state} · last sampled at {_clock(sample['time_ms'])}"
                 else:
@@ -794,13 +731,6 @@ class _Diagram:
                     reading = f'{_contact_reading(contact)} {reading}'
                 notes.append(f'<p class="map-note" id="{reading_id}">{escape(name)} · {reading}</p>')
             hp = health.get(player)
-            if not dead and hp is not None:
-                sources.append((hp["time_ms"], hp["event"], f'{name} · {hp["hp"]:,}/{hp["max_hp"]:,} HP'
-                                f' · {hp["resource_side"]} on {hp["event_type"]}'))
-                if "unavailable_ms" in hp:
-                    detail = "HP readings disagree" if hp["conflicting_hp"] else "HP unavailable"
-                    sources.extend((hp["unavailable_ms"], event, f"{name} · {detail}")
-                                   for event in hp["unavailable_events"])
             health_html = health_cell(hp, death if dead else None, at)
             timers = []
             effects = [] if down else self.effects_by_player.get(player, [])
@@ -809,10 +739,6 @@ class _Diagram:
                     remaining = _application_timer(effect, effect["time_ms"], at)
                     prefix = f'{escape(effect["name"])} · ' if len(self.effect_names) > 1 else ""
                     timers.append(f'<span class="map-effect-timer">{prefix}{remaining}</span>')
-                    sources.append((effect["time_ms"], effect["event"], f'{name} · {effect["name"]} applied or refreshed'))
-            if carrier and carrier.get("application_event") is not None and self.finding.get("time_ms") is not None:
-                sources.append((self.finding["time_ms"], carrier["application_event"],
-                                f'{name} · {self.finding["status_name"]} applied'))
             effects_cell = f'<td class="map-effects">{"".join(timers)}</td>' if self.effect_names else ""
             heading = f'{panel_id}-member-{int(player)}'
             roster.append(f'<tr class="map-member{state}" data-player="{int(player)}" data-role="{role}" '
@@ -824,18 +750,15 @@ class _Diagram:
                 if hit:
                     when = hit["time_ms"]
                     cause = f'{hit["name"]} · lethal hit'
-                    sources.append((when, hit["event"], f'{name} · {cause}'))
                 else:
                     when = loss["time_ms"]
                     cause = f'Death · {loss["killing_name"]}' if loss.get("killing_name") else "Death · cause unrecorded"
-                sources.append((loss["time_ms"], loss["event"], f'{name} died'))
                 roster.append(f'<tr class="map-death-note" data-for-player="{int(player)}" '
                               f'data-death-event="{int(loss["event"])}"><td colspan="{4 if self.effect_names else 3}" '
                               f'headers="{heading}"><span class="clock">{_clock(when)}</span> {escape(cause)}</td></tr>')
             for origin, hit in sorted(consequences[player], key=lambda pair: (pair[1]["hit_ms"], pair[1]["hit_event"])):
                 roster.append(consequence_row(hit, origin, at, heading, 4 if self.effect_names else 3,
                                               qualifiers.get(origin, "")))
-                sources.extend(impact_sources(hit, self.names))
         if missing:
             notes.append(f'<p class="map-note">No usable position sample for {escape(", ".join(missing))}.</p>')
         effect_heading = ""
@@ -846,114 +769,26 @@ class _Diagram:
                  '<th scope="col">Player</th><th scope="col" class="map-hp">HP</th>'
                  f'<th scope="col" class="map-status">{escape(self.finding["status_name"])}</th>{effect_heading}'
                  f'</tr></thead><tbody>{"".join(roster)}</tbody></table>')
-        return table, notes, sources
+        return table, notes
 
     def panel(self, frame: Record, panel_id: str, index: int, ending: set[int], caption: str) -> str:
         at = frame["time_ms"]
-        roster, notes, sources = self._roster(frame, ending, panel_id)
-        for death in frame.get("deaths", []):
-            sources.append((death["time_ms"], death["event"], f"{player_label(death['player'], self.names)} died"))
-        origin = f"{enemy_label(self.anchor['source'], self.enemies)} · {self.anchor['name']} origin at {tuple(self.anchor['position'])}"
-        if self.anchor.get("instance") is not None:
-            origin += f" (instance {self.anchor['instance']})"
-        sources.append((self.anchor["time_ms"], self.anchor["event"], origin))
-        for sample in frame.get("next_positions", []):
-            name = player_label(sample["player"], self.names)
-            sources.append((sample["time_ms"], sample["event"],
-                            f"{name} · next position sample {tuple(sample['position'])}{_position_source(sample)}"))
-        reach_sources = {}
-        roster_sources: dict[tuple[int, tuple[int, ...]], set[int]] = defaultdict(set)
-        undated_hits = []
-        for cast in frame["casts"]:
-            if footprint := cast.get("footprint"):
-                reach_sources[cast["source"], cast["ability"]] = (cast["name"], footprint)
-            if pulls := cast.get("roster_evidence"):
-                roster_sources[cast["source"], tuple(sorted(set(pulls)))].add(cast["event"])
-            if cast["event"] != self.anchor["event"]:
-                instance = f" #{cast['instance']}" if cast.get("instance") is not None else ""
-                description = f"{enemy_label(cast['source'], self.enemies)}{instance} · {cast['name']} at {tuple(cast['position'])}"
-                sources.append((at, cast["event"], description))
-            for hit in cast.get("hits", []):
-                detail = f'{cast["name"]} hit {player_label(hit["player"], self.names)} · cast event {cast["event"]}'
-                if hit.get("death_event") is not None:
-                    detail += f' · linked death event {hit["death_event"]}'
-                elif refs := hit.get("avoidable_evidence"):
-                    detail += f" · avoided by the party on a matching clear · {_references_by_pull(refs)}"
-                if (position := hit.get("position")) is not None:
-                    detail += f' · applied damage target position {tuple(position)}'
-                detail += conflict_evidence(hit)
-                if calculated := hit.get("calculated"):
-                    target = calculated.get("position")
-                    reading = (f'target position {tuple(target)}' if target is not None else "target coordinate unavailable")
-                    description = (f'{cast["name"]} calculated damage on {player_label(hit["player"], self.names)} '
-                                   f'· {reading} · cast event {cast["event"]}')
-                    sources.append((calculated["time_ms"], calculated["event"], description + conflict_evidence(calculated)))
-                if hit.get("time_ms") is None:
-                    undated_hits.append(f'<li>{escape(detail)} · damage event {int(hit["event"])}</li>')
-                else:
-                    sources.append((hit["time_ms"], hit["event"], detail))
-        for r in frame.get("damage_receipts", []):
-            if r["cast_time_ms"] != at:
-                description = (f'{r["name"]} damage on {player_label(r["player"], self.names)} '
-                               f'· applied damage target position {tuple(r["position"])} · cast event {r["cast_event"]}')
-                sources.append((at, r["event"], description + conflict_evidence(r)))
+        roster, notes = self._roster(frame, ending, panel_id)
         followup_notes = []
         for carrier in self.finding["carriers"]:
-            if carrier["player"] in ending:
-                sources.append((at, carrier["removal_event"], f"{self.finding['status_name']} ended on {player_label(carrier['player'], self.names)}"))
-                if followup := carrier.get("followup"):
-                    hits = [h for h in frame.get("health_outcomes", [])
-                            if h.get("removal_event") == carrier["removal_event"]]
-                    if not hits:
-                        lag = followup["time_ms"] - at
-                        when = f"{lag} ms later" if lag > 0 else "in the same frame"
-                        followup_notes.append(f"{followup['name']} cast {when}.")
-                    sources.append((followup["time_ms"], followup["event"], f"{followup['name']} · linked damage packet"))
+            followup = carrier.get("followup")
+            if carrier["player"] in ending and followup and not any(
+                    h.get("removal_event") == carrier["removal_event"] for h in frame.get("health_outcomes", [])):
+                lag = followup["time_ms"] - at
+                when = f"{lag} ms later" if lag > 0 else "in the same frame"
+                followup_notes.append(f"{followup['name']} cast {when}.")
         caption = " ".join([caption, *dict.fromkeys(followup_notes)])
         impacts = [h for h in frame.get("health_outcomes", []) if h["hit_ms"] == at]
-        for hit in impacts:
-            sources.extend(impact_sources(hit, self.names))
         if any(h.get("after_conflict_events") for h in impacts):
             caption += " Simultaneous HP readings disagree."
-        evidence = "".join(f'<li><span class="clock">{_clock(t)}</span> {escape(detail)} · event {int(event)}</li>'
-                           for t, event, detail in sorted(set(sources)))
-        evidence += "".join(undated_hits)
-        for (source, peer_pulls), events in sorted(roster_sources.items()):
-            actor = enemy_label(source, self.enemies)
-            pulls_label = "pull" if len(peer_pulls) == 1 else "pulls"
-            event_label = "cast event" if len(events) == 1 else "cast events"
-            detail = (f'{actor} · {event_label} {", ".join(map(str, sorted(events)))}. '
-                      f'Absent from this pull’s enemy roster. Listed as hostile in {pulls_label} '
-                      f'{", ".join(map(str, peer_pulls))} of this report.')
-            evidence += f'<li class="map-cast-roster-source"><span class="clock">{_clock(at)}</span> {escape(detail)}</li>'
-        for name, footprint in reach_sources.values():
-            refs = ", ".join(footprint["evidence"])
-            maximum = footprint["observed_reach"]
-            comparison = (f'{name} · furthest cast-time hit {maximum:.1f} log units '
-                          f'({footprint["hit_count"]} hits across {footprint["pull_count"]} comparison pulls). '
-                          if maximum is not None else f'{name} · no hit had a usable position at cast time. ')
-            if footprint.get("nearest_miss") is not None:
-                comparison += f'Closest sampled non-recipient {footprint["nearest_miss"]:.1f} log units. '
-                if maximum is not None:
-                    comparison += f'{footprint["conflict_count"]} at or inside the cast-time hit maximum. '
-            else:
-                comparison += 'No sampled non-recipient bounds the outer edge. '
-            evidence += f'<li>{escape(comparison)}{escape(refs)}</li>'
-            stationary = footprint.get("stationary")
-            if stationary:
-                extrema = []
-                if stationary.get("lower") is not None:
-                    extrema.append(f'furthest hit {stationary["lower"]:.1f} across {stationary["hit_pulls"]} pulls')
-                if stationary.get("upper") is not None:
-                    extrema.append(f'nearest non-recipient {stationary["upper"]:.1f} across {stationary["miss_pulls"]} pulls')
-                stable = (f'{name} · stationary samples ({stationary["status"]}) · {", ".join(extrema)} log units. '
-                          f'Held-out samples {stationary["holdout_tests"]}, outside compatible bounds '
-                          f'{stationary["holdout_errors"]}, within uncertain edge {stationary["holdout_ambiguous"]}.')
-                evidence += f'<li>{escape(stable)} {escape(", ".join(stationary["evidence"]))}</li>'
         issue = self.geometry.replay[at].issue
         if issue:
             notes.append(f'<p class="map-note">{escape(issue)}</p>')
-        group = panel_id.rsplit("-frame-", 1)[0]
         packets = hit_readout(frame, self.geometry, self.anchor["event"], self.short_names)
         return (f'<div class="map-frame" id="{panel_id}" role="group" tabindex="-1" aria-labelledby="{panel_id}-moment" '
                 f'data-index="{index}" data-time-ms="{int(at)}">'
@@ -961,9 +796,7 @@ class _Diagram:
                 f'<p class="map-moment" id="{panel_id}-moment"><span class="clock">{_clock(at)}</span> {escape(caption)}</p>'
                 f'{roster}</div>{self._figure_caption(frame, ending)}</figure>'
                 f'<div class="map-diagnostics map-log-only">{packets}{self._cast_readout(frame)}'
-                f'{self._position_note(frame)}{"".join(notes)}</div>'
-                f'<details class="map-sources map-log-only"><summary>Position samples and events</summary>'
-                f'<ul>{evidence}</ul></details></div>')
+                f'{self._position_note(frame)}{"".join(notes)}</div></div>')
 
 
 def mechanic_diagram(finding: Record, result: Record, index: int, focus_event: int | None = None, *,
@@ -984,8 +817,7 @@ def mechanic_diagram(finding: Record, result: Record, index: int, focus_event: i
     early_events = early_removal_events(result.get("overlaps", []))
     steps, panels = [], []
     for i, frame in frames.items():
-        control, panel = f"{group}-time-{i}", f"{group}-frame-{i}"
-        checked = " checked" if frame is selected else ""
+        panel = f"{group}-frame-{i}"
         ending = {c["player"] for c in finding["carriers"] if c["removal_event"] in frame["removals"]}
         early = {p for p in ending if diagram.carriers[p]["removal_event"] in early_events}
         caption, marker = diagram.caption(frame, ending, early)
@@ -1003,11 +835,7 @@ def mechanic_diagram(finding: Record, result: Record, index: int, focus_event: i
         additional = selectable_cast_events(frame, anchor["event"], diagram.linked_events) - represented
         milestones.extend(dict.fromkeys(c["name"] for c in frame["casts"] if c["event"] in additional))
         label = " · ".join(milestones) if milestones else when
-        flag = f'<b class="{marker}" aria-hidden="true">!</b> ' if marker else ""
-        description = escape(f"{when} · {caption}")
-        steps.append(f'<label title="{description}"><input type="radio" class="map-time" id="{control}" '
-                     f'name="{group}-time" value="{i}" aria-label="{description}" aria-controls="{panel}"{checked}>'
-                     f'<span>{flag}{escape(label)}</span></label>')
+        steps.append(step_control(group, i, label, f"{when} · {caption}", frame is selected, marker))
         panels.append(diagram.panel(frame, panel, i, ending, caption))
     notes = []
     if not any(c["contact_status"] == "bracketed" for c in finding["carriers"]):
@@ -1015,24 +843,20 @@ def mechanic_diagram(finding: Record, result: Record, index: int, focus_event: i
     if finding["validation"]["player_timer_competitive"]:
         notes.append("Player timing also fits.")
     note = f'<p class="map-note map-log-only">{escape(" ".join(notes))}</p>' if notes else ""
-    opened = " open" if initially_open else ""
-    return (f'<details id="{group}" class="mechanic-diagram"{opened}><summary>Mechanic map · {escape(anchor["name"])} '
-            f'<span class="clock">{_clock(anchor["time_ms"])}</span></summary>'
-            '<fieldset class="map-times"><legend class="sr-only">Mechanic events</legend>'
-            f'<div class="map-steps">{"".join(steps)}</div></fieldset>'
-            '<label class="map-view-switch"><input type="checkbox"> Show log positions</label>'
-            f'{"".join(panels)}'
-            f'{note}</details>')
+    return diagram_shell(group, anchor["name"], anchor["time_ms"], steps, panels, initially_open, note)
 
 
 def diagram_styles(results: list[Record]) -> str:
     """Share time-step and roster selectors across the offline document."""
-    findings = [f for r in results for f in r.get("radial_findings", []) if f.get("map_frames")]
+    kinds = ("radial_findings", "tower_maps")
+    findings = [f for r in results for kind in kinds for f in r.get(kind, []) if f.get("map_frames")]
     steps = max((len(f["map_frames"]) for f in findings), default=0)
     rules = [f'.mechanic-diagram:has(.map-time[value="{i}"]:checked) > .map-frame[data-index="{i}"] '
              '{ display: grid; }' for i in range(steps)]
-    players = {int(c["player"]) for f in findings for c in f["carriers"]}
-    players.update(player for r in results if r.get("radial_findings") for player in r.get("player_jobs", {}))
+    players = {int(c["player"]) for f in findings for c in f.get("carriers", [])}
+    players.update(p for r in results if any(r.get(kind) for kind in kinds) for p in r.get("player_jobs", {}))
+    players.update(s["player"] for r in results for f in r.get("tower_maps", []) for frame in f["map_frames"]
+                   for key in ("players", "dead_positions") for s in frame.get(key, []))
     for player in sorted(players):
         button = f'.map-member[data-player="{player}"] button'
         marker = f'.map-player[data-player="{player}"]'

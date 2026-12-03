@@ -139,6 +139,8 @@ class StorageTests(unittest.TestCase):
                         old.execute("ALTER TABLE observations DROP COLUMN expires_at")
                     else:
                         # Reproduce the page-less v2 state of a database previously cleared.
+                        old.execute("UPDATE observations SET payload=json_set(payload, '$.observation_version', '22') "
+                                    "WHERE code='Current'")
                         old.execute("UPDATE observations SET expires_at=? WHERE code='Finite'",
                                     (time.time() + 300,))
                         old.execute("DELETE FROM pages WHERE generation IN "
@@ -154,6 +156,19 @@ class StorageTests(unittest.TestCase):
                     assert facts is not None
                     self.assertEqual(set(facts["abilities"]), {"42", "43"})
                     self.assertEqual(db.pulls(), [])
+
+    def test_clear_archives_previous_observations_without_their_original_pages(self):
+        for version in ("23", "24", "25"):
+            with self.subTest(version=version), Store(":memory:") as db:
+                report, fight = publish_cast(db, "Prior")
+                db._db.execute("UPDATE observations SET payload=json_set(payload, '$.observation_version', ?)",
+                               (version,))
+                db._db.execute("DELETE FROM downloads")
+                self.assertEqual(db.clear(), ClearResult(1, 0, 0, 0))
+                facts = db.encounter_knowledge(report, fight)
+                assert facts is not None
+                self.assertEqual(facts["abilities"]["42"]["first_cast_range_ms"], [400, 400])
+                self.assertEqual(db.pulls(), [])
 
     def test_stale_observation_without_pages_is_counted_and_removed(self):
         with Store(":memory:") as db:

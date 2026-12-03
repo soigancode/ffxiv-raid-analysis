@@ -107,7 +107,9 @@ class ReportWorkflowTests(unittest.TestCase):
                 cli._details("Sample", review.results[0])
         note = "The closing losses include 1 death with no recorded killing ability or linked lethal hit."
         self.assertNotIn('class="timeline"', document)
-        self.assertIn("Wipe trigger unknown.", document)
+        headline = "Wipe trigger unknown · Pulse killed 2"
+        self.assertIn(headline, document)
+        self.assertIn(headline, output.getvalue())
         self.assertIn(f"Wipe sequence\n  0:00.400  Pulse killed 2. (20 ms span)\n  {note}\n", output.getvalue())
         self.assertIn("Sample/fight 1/event 5", output.getvalue())
 
@@ -180,21 +182,25 @@ class ReportWorkflowTests(unittest.TestCase):
             self.assertNotIn("Test <A>", redacted)
             pages.assert_called_once()
 
-    def test_wipe_coverage_distinguishes_recorded_endings_and_excludes_other_outcomes(self):
+    def test_overviews_keep_wipe_totals_and_pull_findings(self):
+        base = {"encounter": "Arena", "deaths": 0, "engine_version": "1", "knowledge_revision": "a"}
         results = [
-            {"outcome": "wipe", "wipe_sequence": {"kind": "party_loss"}},
-            {"outcome": "wipe", "wipe_sequence": {"kind": "linked_losses"}},
-            {"outcome": "wipe", "wipe_sequence": {"kind": "wipe_call"}},
-            {"outcome": "wipe", "wipe_sequence": None},
-            {"outcome": "incomplete", "wipe_sequence": None},
-            {"outcome": "clear", "wipe_sequence": None},
+            {**base, "pull": 1, "outcome": "wipe", "summary": "Wipe.", "wipe_sequence": {"kind": "wipe_call"}},
+            {**base, "pull": 2, "outcome": "wipe", "summary": "Wipe. Cause unknown."},
+            {**base, "pull": 3, "outcome": "incomplete", "summary": "Incomplete."},
+            {**base, "pull": 4, "outcome": "clear", "summary": "Clear."},
         ]
-        self.assertEqual(
-            service.wipe_coverage(results),
-            "Wipe evidence (4) · 1 with a whole-party loss to one ability · 1 with linked deaths"
-            " · 1 with a recorded wipe call · 1 unresolved",
-        )
-        self.assertEqual(service.wipe_coverage(results[-2:]), "")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli._overview("Sample", results, 4)
+        document = cli.render_report("Sample", service.ReportReview(results, [], 4))
+        self.assertIn("<dt>Wipes</dt><dd>2</dd>", document)
+        self.assertIn("1 still in progress", document)
+        self.assertIn("1 clear, 2 wipes, 1 incomplete", out.getvalue())
+        for rendered in (document, out.getvalue()):
+            self.assertIn("Wipe called", rendered)
+            self.assertIn("Cause unknown.", rendered)
+            self.assertNotIn("Wipe evidence", rendered)
 
     def test_import_reuse_rebuild_and_revisioned_held_out_comparison(self):
         api = SampleAPI()

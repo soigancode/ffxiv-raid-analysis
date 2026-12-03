@@ -3,7 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ..service import Record, player_label, remaining_effect_ms, short_player_labels
+from ..service import Record, enemy_label, player_label, remaining_effect_ms, short_player_labels
 
 
 @dataclass(frozen=True)
@@ -12,6 +12,7 @@ class BriefEvent:
     text: str
     removal_event: int | None = None
     cast_event: int | None = None
+    note: str | None = None
 
     @property
     def source_event(self) -> int | None:
@@ -100,7 +101,7 @@ def early_removal_events(findings: list[Record]) -> set[int]:
 def _overlap_brief(findings: list[Record], roster: dict[int, str]) -> tuple[str, list[BriefEvent]]:
     labels = short_player_labels(roster)
     victims = {player for f in findings for player in f["players"]}
-    headline = f"{findings[0]['name']} overlap killed {len(victims)}"
+    loss = f"{findings[0]['name']} overlap killed {len(victims)}"
     repeats = _repeat_events(findings, labels)
     carriers = [carrier for carrier, _, _ in repeats if carrier is not None]
     events = [event for _, event, _ in repeats]
@@ -109,10 +110,61 @@ def _overlap_brief(findings: list[Record], roster: dict[int, str]) -> tuple[str,
         unique = list(dict.fromkeys(carriers))
         subject = "debuff" if len(repeats) == 1 else "debuffs"
         timing = "too early" if all(early for _, _, early in repeats) else "second"
-        headline += f" · {_names(unique, labels)}’s {subject} ended {timing}"
+        cause = f"{_names(unique, labels)}’s {subject} ended {timing}"
     else:
-        headline += " · Second carrier unclear" if len(repeats) == 1 else " · Second carriers unclear"
-    return headline, sorted(events, key=lambda e: e.time_ms)[:3]
+        cause = "Second carrier unclear" if len(repeats) == 1 else "Second carriers unclear"
+    return f"{cause} · {loss}", sorted(events, key=lambda e: e.time_ms)[:3]
+
+
+def _closing_brief(result: Record, sequence: Record, headline: str) -> tuple[str, list[BriefEvent]]:
+    attack = sequence.get("closing_attack")
+    if not attack:
+        rows = [BriefEvent(row["first_ms"], sequence["summary"] if sequence["kind"] == "party_loss" else row["text"])
+                for row in sequence.get("events", [])[:3]]
+        return headline, rows
+
+    events = []
+    prior = attack["preceding"]
+    if attack["missed_target"]:
+        other = "The other cast" if len(prior["companions"]) == 1 else "Another cast"
+        side = prior.get("relative_to_companion")
+        label = f"{side.capitalize()} {prior['name']}" if side else prior["name"]
+        detail = f"{label} hit nobody. {other} targeted a player."
+        note = None
+        if attack["possible_soak"] and 2 * attack["direct_deaths"] >= sequence["closing_deaths"]:
+            if attack.get("missed_tower_soak"):
+                tower = f"{prior['name']} {side}" if side else prior["name"]
+                usual = attack.get("usual_soaker")
+                if usual and usual["player"] is not None:
+                    name = player_label(usual["player"], short_player_labels(result.get("player_names", {})))
+                    tower += f", usually {name}"
+                    position = usual["position"]
+                    spot = f"{position} tower" if position in ("inner", "outer") else "tower"
+                    scope = "other pulls with a confirmed soak" if usual["unresolved"] else "comparable pulls"
+                    detail = (f"Wave {usual['wave']} {spot} missed. {name} soaked it on "
+                              f"{usual['support']}/{usual['observed']} {scope}.")
+                    if usual.get("availability") == "dead":
+                        detail += f" {name} was already dead."
+                headline = f"Missed tower soak ({tower}) · {attack['name']} killed {attack['direct_deaths']}"
+            controls = prior["comparisons"]
+            note = (f"On other comparable pulls, {attack['name']} followed "
+                    f"{controls['no_player']['followed']}/{controls['no_player']['casts']} casts with no player target "
+                    f"and {controls['player']['followed']}/{controls['player']['casts']} casts targeting a player.")
+        events.append(BriefEvent(prior["time_ms"], detail, cast_event=prior["event"], note=note))
+
+    caster = enemy_label(attack["source"], result.get("enemy_names", {}), disambiguate=False)
+    location = " from the same spot" if attack["missed_target"] else ""
+    hits = attack["hit_players"]
+    victims = f"{hits} hit, " if hits is not None else ""
+    events.append(BriefEvent(attack["time_ms"], f"{caster} cast {attack['name']}{location} → "
+                             f"{victims}{attack['direct_deaths']} killed.", cast_event=attack["event"]))
+    for group in attack["status_losses"]:
+        count, traced = group["credited"], group["traced"]
+        noun = "death" if count == 1 else "deaths"
+        events.append(BriefEvent(group["first_ms"], f"{count} {noun} credited to {group['name']} · "
+                                 f"{traced} traced to {attack['name']}."))
+    events.extend(BriefEvent(row["first_ms"], row["text"]) for row in attack["other_losses"])
+    return headline, sorted(events[:3], key=lambda event: event.time_ms)
 
 
 def pull_brief(result: Record) -> tuple[str, list[BriefEvent]]:
@@ -137,11 +189,13 @@ def pull_brief(result: Record) -> tuple[str, list[BriefEvent]]:
     elif result.get("root_cause"):
         headline = result["root_cause"]
     elif sequence:
-        headline = f"{headline} Wipe trigger unknown."
+        headline = f"Wipe trigger unknown · {headline.rstrip('.')}"
         if sequence.get("kind") in {"linked_losses", "party_loss"} and sequence.get("closing_deaths"):
             findings = _main_overlaps(result, sequence["closing_deaths"])
             if findings:
                 headline, events = _overlap_brief(findings, result.get("player_names", {}))
+            else:
+                headline, events = _closing_brief(result, sequence, headline)
     if result.get("responsibility"):
         headline = f"{headline} · {result['responsibility']}"
     return headline, events

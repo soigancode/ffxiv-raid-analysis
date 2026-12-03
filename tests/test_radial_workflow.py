@@ -8,6 +8,7 @@ from unittest.mock import patch
 from raid_analysis import cli, engine
 from raid_analysis.cli import _details
 from raid_analysis.reporting.html_report import render_report
+from raid_analysis.reporting.map_geometry import MapGeometry
 from raid_analysis.reporting.radial_report import contact_lines
 from raid_analysis.service import ReportReview
 from raid_analysis.storage import Store
@@ -52,7 +53,7 @@ def synthetic_pull(pull: int):
 
 
 class RadialWorkflowTests(unittest.TestCase):
-    def test_conflicting_overlay_is_written_and_cli_exits_with_diagnostic(self):
+    def test_position_disagreement_is_shown_on_its_map_and_export_succeeds(self):
         examples = [synthetic_pull(p) for p in range(1, 9)]
         result = engine.analyse(examples[-1], engine.learn(examples[:-1]))
         result.update(pull=8, encounter="Synthetic encounter", duration_ms=20_000, engine_version="test",
@@ -65,30 +66,24 @@ class RadialWorkflowTests(unittest.TestCase):
         cast["footprint"] = {"observed_reach": 500, "status": "hits_only", "hit_count": 3,
                              "pull_count": 2, "evidence": []}
         review = ReportReview([result], [], 1)
-        self.assertEqual(set(review.disputed_casts), {(8, cast["event"])})
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "raids.db"
             with Store(db):
                 pass
             html = Path(directory) / "report.html"
-            err = io.StringIO()
-            with patch.object(cli.service, "results_for", return_value=review), redirect_stdout(io.StringIO()), redirect_stderr(err):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(cli.service, "results_for", return_value=review), redirect_stdout(out), redirect_stderr(err):
                 status = cli.main(["--database", str(db), "analyse", "Example", "--offline", "--output", str(html)])
-            self.assertEqual(status, 3)
-            self.assertIn("Pull 8 at 0:03.000 · Beacon", err.getvalue())
+            self.assertEqual(status, 0)
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(out.getvalue().strip(), str(html))
             doc = html.read_text()
-            self.assertGreater(doc.index('<details class="geometry-details"><summary>AoE sampling details</summary>'),
-                               doc.index('<details class="pull"'))
+            self.assertNotIn("AoE sampling details", doc)
             self.assertIn('class="map-aoe', doc)
-            notice = review.geometry_notice()
-            assert notice is not None
-            self.assertEqual(notice.summary, "AoE position conflicts on 1 cast (1 with cast-time coordinates, "
-                             "0 with estimates or earlier coordinates only).")
-            self.assertIn(f'<p class="geometry-notice">{notice.summary} ', doc)
-            self.assertIn(f'<a href="#{notice.control}">{notice.link_text}</a>', doc)
-            self.assertIn(f'id="{notice.control}"', doc)
+            self.assertIn('<p class="map-geometry-note">AoE estimate differs from a cast-time sample.', doc)
+            self.assertIn("Show log positions", doc)
 
-    def test_comparison_evidence_is_counted_per_ability_and_local_disagreements_per_cast(self):
+    def test_cast_checks_distinguish_disputed_radius_from_exact_held_and_interpolated_positions(self):
         footprint = {"status": "contradicted", "observed_reach": 5}
         cast = {"name": "Beacon", "ability": 21, "position": [0, 0], "event": 8, "hit_players": 0,
                 "footprint": footprint}
@@ -104,31 +99,22 @@ class RadialWorkflowTests(unittest.TestCase):
         held = occurrence(200, [older], [{**cast, "event": 14}], [newer])
         exact = occurrence(300, [{**newer, "time_ms": 300, "position": [2, 0]}],
                            [{**cast, "ability": 22, "event": 20}])
-        review = ReportReview([{"pull": 1, "radial_findings": [peer_only, peer_only]},
-                               {"pull": 2, "radial_findings": [peer_only, held, held, exact]}], [], 2)
-        notice = review.geometry_notice(preferred_pull=1)
-        assert notice is not None
-        self.assertEqual(notice.summary, "AoE position conflicts on 2 casts (1 with cast-time coordinates, "
-                         "1 with estimates or earlier coordinates only). Cross-pull radius evidence conflicts "
-                         "for 2 abilities.")
-        self.assertEqual(notice.link_text, "Inspect Pull 2 at 0:00.200 · Beacon (event 14).")
-        self.assertEqual(notice.control, "map-2-1-time-0")
-        self.assertTrue(notice.log_view)
-        self.assertEqual(review.disputed_casts[2, 14][0].check.position_sources, {"held"})
-        self.assertEqual(review.disputed_casts[2, 20][0].check.position_sources, {"cast_time"})
-        # A conflicting comparison still raises a warning on a pull with no local disagreement.
-        peer_notice = ReportReview(review.results[:1], [], 1).geometry_notice()
-        assert peer_notice is not None
-        self.assertEqual(peer_notice.summary, "Cross-pull radius evidence conflicts for 1 ability.")
-        self.assertIn("Inspect comparison evidence in Pull 1", peer_notice.link_text)
+        comparison, = MapGeometry(peer_only).checks[100]
+        self.assertTrue(comparison.comparison_disputed)
+        self.assertFalse(comparison.position_sources)
+        previous, = MapGeometry(held).checks[200]
+        self.assertEqual(previous.position_sources, {"held"})
+        self.assertTrue(previous.logged.disputed)
+        self.assertFalse(previous.replay.disputed)
+        measured, = MapGeometry(exact).checks[300]
+        self.assertEqual(measured.position_sources, {"cast_time"})
 
         # Both endpoints lie outside the disk. Only the line between them crosses it.
         crossing = occurrence(200, [{**older, "position": [-40, 0]}], [cast], [newer])
-        replay = ReportReview([{"pull": 1, "radial_findings": [crossing]}], [], 1)
-        self.assertEqual(replay.disputed_casts[1, 8][0].check.position_sources, {"interpolated"})
-        replay_notice = replay.geometry_notice()
-        assert replay_notice is not None
-        self.assertFalse(replay_notice.log_view)
+        interpolated, = MapGeometry(crossing).checks[200]
+        self.assertEqual(interpolated.position_sources, {"interpolated"})
+        self.assertTrue(interpolated.replay.disputed)
+        self.assertFalse(interpolated.logged.disputed)
 
     def test_held_out_clear_reports_the_crossing_and_the_recorded_consequence(self):
         subjects = [synthetic_pull(pull) for pull in range(1, 9)]
@@ -164,7 +150,7 @@ class RadialWorkflowTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             _details("Example", result)
-        self.assertIn("Mechanic map · Beacon", html)
+        self.assertIn('<summary>Beacon <span class="clock">', html)
         self.assertIn("Inferred expanding circle · Beacon", out.getvalue())
         # The outside sample, removal, effect application and damage have distinct times.
         for when, text in [

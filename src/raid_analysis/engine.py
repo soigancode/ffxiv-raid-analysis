@@ -5,17 +5,24 @@ from collections.abc import Iterable
 from typing import Any
 
 from .mechanics.actor_context import peer_cast_sources
+from .mechanics.boss_positions import BossPositions
 from .mechanics.cast_avoidance import attach_avoidable_hits, clear_cast_groups
 from .mechanics.cast_context import coordinates, nearby_casts, nearby_statuses, resolved_casts
+from .mechanics.cast_positions import cast_snapshot_positions
+from .mechanics.cast_predecessor import comparison_casts, positioned_waves
 from .mechanics.cast_reach import attach_cast_reaches, cast_reach_samples
+from .mechanics.closing_attack import closing_attack
 from .mechanics.life_state import death_intervals
 from .mechanics.map_health import health_reading, map_health_history
-from .mechanics.overlap import overlap_findings
+from .mechanics.overlap import compatible_peers, overlap_findings
 from .mechanics.packet_evidence import attack_packets
 from .mechanics.radial_effects import map_effect_intervals
 from .mechanics.radial_evidence import ObservedPosition, Position, map_position_history, party_map_windows, radial_episodes
 from .mechanics.radial_model import radial_findings
 from .mechanics.status_evidence import link_status_origins
+from .mechanics.tower_map import paired_tower_candidates, tower_frame_times, tower_maps
+from .mechanics.tower_radius import tower_radius_samples
+from .mechanics.tower_soakers import soak_waves, usual_soaker
 
 # Matching windows are deliberately narrow. They limit which observations we link,
 # rather than describing the timing or requirements of any particular encounter.
@@ -24,8 +31,8 @@ CORROBORATION_WINDOW_MS = 5_000
 TERMINAL_WINDOW_MS = 5_000
 LOSS_SEQUENCE_GAP_MS = 30_000
 HEAL_CONTEXT_MS = 5_000
-ENGINE_VERSION = "28"
-OBSERVATION_VERSION = "22"
+ENGINE_VERSION = "34"
+OBSERVATION_VERSION = "27"
 
 Record = dict[str, Any]
 
@@ -78,7 +85,8 @@ def observe(report: Record, fight: Record, events: Iterable[Record]) -> Record:
     players = set(jobs)
     enemies = {npc["id"] for npc in fight["enemyNPCs"] or ()}
     names = {a["gameID"]: a["name"] for a in master["abilities"] or ()}
-    evidence = _extract_events(events, start, players, enemies, names, peer_cast_sources(report, fight))
+    evidence = _extract_events(events, start, players, enemies, names, peer_cast_sources(report, fight),
+                               BossPositions(report, fight))
     return {
         "observation_version": OBSERVATION_VERSION,
         "report_code": report["code"],
@@ -99,7 +107,7 @@ def observe(report: Record, fight: Record, events: Iterable[Record]) -> Record:
 
 
 def _chronological_events(
-    events: Iterable[Record], start: int, players: set[int], enemies: set[int],
+    events: Iterable[Record], start: int, players: set[int], enemies: set[int], bosses: BossPositions,
 ) -> tuple[list[tuple[int, int, Record]], dict[int, list[Position]], dict[int, list[Record]]]:
     # FF Logs can interleave event categories out of timestamp order. Keep the
     # source number as both the tie-breaker and the link back to the raw page.
@@ -109,6 +117,8 @@ def _chronological_events(
     for number, event in enumerate(events, start=1):
         kind, source, target = event["type"], event.get("sourceID"), event.get("targetID")
         if not event.get("simulated"):
+            if source in bosses.candidates or target in bosses.candidates:
+                bosses.observe(_integer(event["timestamp"], "event timestamp") - start, number, event, players)
             if target in players and kind in ("death", "resurrect"):
                 time = _integer(event["timestamp"], "event timestamp") - start
                 health[target].append({"time_ms": time, "event": number, "event_type": kind})
@@ -133,14 +143,16 @@ def _chronological_events(
             "applydebuffstack", "removedebuffstack", "removedebuff", "dispel",
         ):
             continue
-        fields = ("type", "sourceID", "targetID", "abilityGameID", "sourceInstance", "amount",
+        fields = ("type", "sourceID", "targetID", "abilityGameID", "sourceInstance", "targetInstance", "amount", "hitType",
                   "overkill", "absorbed", "mitigated", "simulated", "killerID", "killerInstance",
                   "killingAbilityGameID", "targetResources", "packetID", "extraAbilityGameID", "tick",
                   "duration")
         projection = {key: event[key] for key in fields if key in event}
-        if kind == "cast" and source in enemies and isinstance(event.get("sourceResources"), dict):
-            projection["sourceResources"] = {k: event["sourceResources"][k] for k in ("x", "y")
-                                             if k in event["sourceResources"]}
+        if source in enemies and (kind == "cast" or (kind == "damage" and event.get("packetID") is None
+                                                     and event.get("amount") == 0)):
+            # Compare original cast and zero-damage snapshots before extracting their coordinates.
+            if isinstance(event.get("sourceResources"), dict):
+                projection["sourceResources"] = event["sourceResources"]
         if kind in ("cast", "begincast") and source in players and isinstance(event.get("sourceResources"), dict):
             projection["sourceResources"] = {k: event["sourceResources"][k] for k in ("hitPoints", "maxHitPoints")
                                              if k in event["sourceResources"]}
@@ -151,7 +163,7 @@ def _chronological_events(
 
 def _extract_events(
     events: Iterable[Record], start: int, players: set[int], enemies: set[int], names: dict[int, str],
-    peer_sources: dict[int, list[int]],
+    peer_sources: dict[int, list[int]], bosses: BossPositions,
 ) -> Record:
     abilities: dict[str, Record] = {}
     deaths: list[Record] = []
@@ -163,7 +175,7 @@ def _extract_events(
     player_casts: dict[str, int] = {}
     status_applications = []
     cast_sources = enemies | peer_sources.keys()
-    spatial_rows, positions, health = _chronological_events(events, start, players, cast_sources)
+    spatial_rows, positions, health = _chronological_events(events, start, players, cast_sources, bosses)
     # Keep the peer-based actor attribution confined to the cast/geometry path.
     rows = ([r for r in spatial_rows if r[2].get("sourceID") not in peer_sources
              or r[2]["type"] not in ("cast", "begincast")] if peer_sources else spatial_rows)
@@ -245,17 +257,23 @@ def _extract_events(
     episodes = radial_episodes(rows, positions, casts, packets, players, names)
     windows = party_map_windows(episodes)
     intervals = death_intervals(rows, players, positions)
-    map_health, zero_hp = map_health_history(health, windows, intervals, positions)
-    hit_samples, miss_samples, stationary_samples = cast_reach_samples(rows, positions, casts, health, intervals)
+    families = paired_tower_candidates(casts)
+    paired_times, health_times = tower_frame_times(casts, players, families)
+    health_windows = [*windows, *((at, at) for at in health_times)]
+    map_health, zero_hp = map_health_history(health, health_windows, intervals, positions)
+    snapshots = cast_snapshot_positions(rows, positions, casts, health, intervals, paired_times)
+    hit_samples, miss_samples, stationary_samples = cast_reach_samples(rows, casts, snapshots)
     return {
         "resolved_casts": casts,
+        "tower_radius_samples": tower_radius_samples(families, players, snapshots),
         "cast_hit_samples": hit_samples,
         "cast_miss_samples": miss_samples,
         "cast_stationary_samples": stationary_samples,
         "status_applications": status_applications,
         "attack_packets": packets,
         "radial_episodes": episodes,
-        "map_positions": map_position_history(positions, players, windows),
+        "map_positions": map_position_history(positions, players, windows, paired_times),
+        "map_boss": bosses.frames(paired_times),
         "map_health": map_health,
         "map_zero_hp": zero_hp,
         "map_effect_intervals": map_effect_intervals(rows, episodes, names, players),
@@ -354,10 +372,23 @@ def learn(observations: Iterable[Record]) -> Record:
     overlap_pulls = []
     radial_pulls = []
     reach_pulls = []
+    cast_pulls = []
     for key, obs in sorted(pulls.items()):
         source = {"report_code": key[0], "fight_id": key[1], "start_epoch_ms": obs["start_epoch_ms"],
                   "outcome": obs["outcome"]}
         reach_fields = ("cast_hit_samples", "cast_miss_samples", "cast_stationary_samples")
+        if obs.get("classified_roster"):
+            waves = list(positioned_waves(obs.get("resolved_casts", [])))
+            larger_waves = [{k: wave[0][k] for k in ("source", "ability", "event")} for wave in waves
+                            if len(wave) > 2 and not any(c.get("roster_evidence") for c in wave)]
+            casts = comparison_casts(obs, waves)
+            radius_samples = obs.get("tower_radius_samples", [])
+            soaks = soak_waves(obs, waves)
+            if casts or larger_waves or radius_samples or soaks:
+                cast_pulls.append({**source, **{k: obs[k] for k in (
+                    "encounter_id", "difficulty", "has_echo", "party_size", "players")},
+                    "comparison_casts": casts, "larger_waves": larger_waves, "tower_radius_samples": radius_samples,
+                    "soak_waves": soaks})
         clear_groups = clear_cast_groups(obs)
         if (clear_groups or any(obs.get(k) for k in reach_fields)) and obs.get("classified_roster"):
             reach_pulls.append({**source, **{k: obs[k] for k in (
@@ -388,7 +419,7 @@ def learn(observations: Iterable[Record]) -> Record:
 
     return {"pull_count": len({obs["start_epoch_ms"] for obs in pulls.values()}),
             "abilities": abilities, "overlap_pulls": overlap_pulls, "radial_pulls": radial_pulls,
-            "reach_pulls": reach_pulls}
+            "reach_pulls": reach_pulls, "cast_pulls": cast_pulls}
 
 
 def _reference(pull: Record, event: int) -> str:
@@ -698,7 +729,7 @@ def _unresolved_wipe(obs: Record, closing: list[Record]) -> str:
             return f"Wipe. No killing ability recorded for the {unnamed} closing {noun}."
         return f"Wipe. {len(closing)} closing deaths. No confirmed multi-player damage sequence."
     if len(deaths) == 1 and deaths[0]["killing_name"]:
-        return f'Wipe. {deaths[0]["killing_name"]} recorded for 1 death. Wipe trigger unresolved.'
+        return f'Wipe. Wipe trigger unknown · {deaths[0]["killing_name"]} recorded for 1 death.'
     return "Wipe. The recorded deaths do not establish a closing loss sequence."
 
 
@@ -796,6 +827,10 @@ def analyse(observation: Record, knowledge: Record) -> Record:
     if sequence and sequence["kind"] in {"linked_losses", "party_loss"}:
         closing_deaths = {death["event"] for death in closing}
         sequence["closing_deaths"] = len(closing_deaths)
+        if attack := closing_attack(obs, closing, knowledge.get("cast_pulls", ())):
+            remaining = [d for d in closing if d["event"] not in attack["death_events"]]
+            attack["other_losses"] = [_wave_event(group) for group in _loss_groups(obs, remaining)]
+            sequence["closing_attack"] = attack
     overlaps = overlap_findings(obs, knowledge.get("overlap_pulls", []), closing_deaths=closing_deaths)
     context = nearby_casts(obs, overlaps)
     statuses = nearby_statuses(obs, overlaps)
@@ -805,14 +840,28 @@ def analyse(observation: Record, knowledge: Record) -> Record:
         for kind in ("cast", "damage", "origin"):
             cast[kind + "_evidence"] = [_reference(obs, n) for n in cast.pop(kind + "_events")]
         cast["evidence"] = cast["cast_evidence"] + cast["damage_evidence"]
+    attack = (sequence or {}).get("closing_attack")
+    towers = tower_maps(obs, knowledge.get("cast_pulls", ()), attack)
+    if attack:
+        # A local closing cast can earn a replay on its own. Naming a missed
+        # tower also requires the same pattern on independent comparable pulls.
+        missed = next((tower for tower in towers if attack["possible_soak"] and tower["comparison_evidence"]
+                       and tower["anchor"]["event"] == attack["preceding"]["event"]), None)
+        attack["missed_tower_soak"] = missed is not None
+        if missed:
+            event = missed["anchor"]["event"]
+            frame = next(f for f in missed["map_frames"] if any(c["event"] == event for c in f["casts"]))
+            peers = compatible_peers(obs, knowledge.get("cast_pulls", ()))
+            waves = soak_waves(obs, list(positioned_waves(obs["resolved_casts"])))
+            if assignment := usual_soaker(obs, event, waves, peers, missed["radius_estimate"], frame):
+                attack["usual_soaker"] = assignment
     summaries = {"clear": "Clear.", "wipe": "", "incomplete": "Pull still in progress.",
                  "unknown": "Encounter outcome unknown."}
     summary = summaries[outcome]
     limitations = []
     if outcome == "wipe":
         summary = "Wipe. " + sequence["summary"] if sequence else _unresolved_wipe(obs, closing)
-        limitations.append("The initiating mistake, intent before any recorded wipe call and individual "
-                           "responsibility cannot be established from these observations.")
+        limitations.append("Spoken assignments and the party’s intent before a wipe call are unknown.")
     if obs["death_events"]:
         limitations.append("Healing, shield absorption, mitigation and HP are shown where recorded. "
                            "The timing of an attached HP sample relative to damage application is uncertain.")
@@ -840,6 +889,7 @@ def analyse(observation: Record, knowledge: Record) -> Record:
         "nearby_casts": context,
         "nearby_statuses": statuses,
         "radial_findings": circles,
+        "tower_maps": towers,
         "map_deaths": obs.get("map_deaths", []),
         "comparisons": _comparisons(obs, knowledge), "limitations": limitations,
     }

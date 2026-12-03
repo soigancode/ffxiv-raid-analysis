@@ -64,9 +64,6 @@ def _overview(code: str, results: list[dict], total: int) -> None:
     wipes_label = "wipe" if outcomes["wipe"] == 1 else "wipes"
     print(f"{outcomes['clear']} {clears}, {outcomes['wipe']} {wipes_label}, "
           f"{outcomes['incomplete']} incomplete, {outcomes['unknown']} undetermined outcomes.")
-    coverage = service.wipe_coverage(results)
-    if coverage:
-        print(coverage)
 
 
 def _details(code: str, result: dict) -> None:
@@ -75,6 +72,8 @@ def _details(code: str, result: dict) -> None:
     print(f"{result['outcome'].capitalize()}. {headline}".rstrip())
     for event in lines:
         print(f"  {elapsed_clock(event.time_ms, precise=True)}  {event.text}")
+        if event.note:
+            print(f"             {event.note}")
     if history := result.get("encounter_history"):
         print("Encounter knowledge")
         for line in history_lines(history):
@@ -163,9 +162,6 @@ def _display(db: Store, code: str, detail: int | None, selection: service.Import
             _details(code, review.results[0])
         else:
             _overview(code, review.results, review.total_pulls)
-    if notice := review.geometry_notice(detail):
-        print(f"{code} · {notice}", file=sys.stderr)
-        return 3
     return 0
 
 

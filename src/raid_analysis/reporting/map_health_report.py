@@ -3,7 +3,7 @@
 from collections import defaultdict
 from html import escape
 
-from ..service import Record, player_label
+from ..service import Record
 from .time_format import elapsed_clock
 
 
@@ -87,7 +87,7 @@ def delayed_consequences(finding: Record, result: Record) -> dict[int, list[Reco
     findings = result.get("radial_findings") or [finding]
     supported = _supported_removals(findings, overlaps)
     removal_hits = {h["hit_event"]: h["removal_event"] for f in findings for frame in f.get("map_frames", [])
-                    for h in frame.get("health_outcomes", []) if h.get("removal_event") in frame["removals"]
+                    for h in frame.get("health_outcomes", []) if h.get("removal_event") in frame.get("removals", [])
                     and h["removal_event"] == supported.get(h["cast_event"]) and h["hit_ms"] > frame["time_ms"]}
     closing = {(f["second_cast_event"], player) for f in overlaps if f.get("closing") and "second_cast_event" in f
                for player in f["players"]}
@@ -166,25 +166,3 @@ def consequence_row(hit: Record, origin: int, at: int, heading: str, columns: in
             f'<td class="map-hp" headers="{heading}" title="{escape(hint)}">{escape(change)}</td> '
             f'<td class="map-hit-note" colspan="{columns - 2}" headers="{heading}">'
             f'{escape(note)}</td></tr>')
-
-
-def impact_sources(hit: Record, names: dict[int, str]) -> list[tuple[int, int, str]]:
-    name = player_label(hit["player"], names)
-    label = f'{hit["name"]} on {name}'
-    sources = [(hit["hit_ms"], hit["hit_event"], f'{label} · applied damage from cast event {hit["cast_event"]}')]
-    for key, when in (("pre_hit", "Last reading before damage"), ("after", "On damage")):
-        if sample := hit[key]:
-            detail = f"{label} · {when} · {_percent(sample)} · {_fraction(sample)}"
-            sources.append((sample["time_ms"], sample["event"], detail))
-        elif key == "pre_hit" and (previous := hit.get("pre_hit_last_known")):
-            detail = f"{label} · last known before damage · {_percent(previous)} {_observation(previous)}"
-            sources.append((previous["time_ms"], previous["event"], detail))
-        elif key == "after":
-            sources.append((hit["hit_ms"], hit["hit_event"], f"{label} · damage packet HP unavailable"))
-    if hit.get("death_event") is not None:
-        sources.append((hit["death_ms"], hit["death_event"], f'{name} · death linked to hit {hit["hit_event"]}'))
-    if conflicts := hit.get("after_conflict_events"):
-        detail = f'{label} · simultaneous HP readings disagree across events {", ".join(map(str, conflicts))}'
-        sources.append((hit["hit_ms"], hit["hit_event"], detail))
-    return sources
-

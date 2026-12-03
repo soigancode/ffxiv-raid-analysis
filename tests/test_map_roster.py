@@ -1,8 +1,7 @@
-import re
 import unittest
-from xml.etree import ElementTree
 
 from raid_analysis.reporting.spatial_report import mechanic_diagram
+from test_spatial_report import map_frames
 
 
 def readouts(carriers, effects=(), deaths=(), jobs=None, health=(), dead_positions=(), health_outcomes=(),
@@ -32,8 +31,7 @@ def readouts(carriers, effects=(), deaths=(), jobs=None, health=(), dead_positio
     result = {"pull": 1, "player_names": {1: "Amber Reed", 2: "Blue Sprig", 3: "Fern Brook"},
               "map_deaths": deaths, "player_jobs": jobs or {}}
     html = mechanic_diagram(finding, result, 0)
-    return [ElementTree.fromstring(fragment) for fragment in
-            re.findall(r'<div class="map-frame" [^>]+>.*?</details></div>', html)]
+    return map_frames(html)
 
 
 def statuses(readout):
@@ -111,8 +109,10 @@ class MapRosterTests(unittest.TestCase):
             row, = view.findall(".//table/tbody/tr[@data-player='1']")
             self.assertEqual(row.findtext("td[@class='map-hp']"), "0%")
             self.assertIsNone(row.find(".//span[@class='map-effect-timer']"))
-            self.assertIn("Amber Reed died · event 9", "".join(view.itertext()))
-        self.assertIn("positive HP recorded · event 16", "".join(views[3].itertext()))
+            cell, = row.findall("td[@class='map-hp']")
+            self.assertEqual(cell.get("title"), "Dead · death recorded at 0:01.500 · event 9")
+        revived, = views[3].findall(".//tbody/tr[@data-player='1']/td[@class='map-hp']")
+        self.assertEqual(revived.text, "—")
 
     def test_secondary_timers_follow_the_recipient_across_an_early_cleanse_and_refresh(self):
         carriers = [{"player": p, "removal_event": event, "duration_ms": 9500, "contact_status": "bracketed"}

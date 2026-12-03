@@ -67,7 +67,7 @@ def hit_readout(frame: Record, geometry: MapGeometry, anchor: int, names: dict[i
                 where = _relative_position(point, cast, geometry) if point else "no target coordinate"
                 detail += f' · {later} · {where}'
             if calculated.get("conflicting_position_events") or hit.get("conflicting_position_events"):
-                detail += " · simultaneous coordinates disagree (see events)"
+                detail += " · simultaneous coordinates disagree"
             rows.append(f'<p class="map-packet-reading" data-hit-event="{int(hit["event"])}">{detail}.</p>')
     origins = {r["cast_time_ms"] for r in frame.get("damage_receipts", []) if r["cast_time_ms"] != at}
     for time in sorted(origins):

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from math import dist
 from typing import Literal
 
+from ..mechanics.cast_positions import interpolate_position as interpolate_position
 from ..mechanics.radial_map import Record
 
 Point = tuple[float, float]
@@ -38,13 +39,6 @@ def _add_consistent(knots: dict[int, float], proposals: dict[int, list[float]]) 
     possible = {at: radii[0] for at, radii in proposals.items() if at not in knots
                 and min(radii) == max(radii) and _ordered_with(at, radii[0], knots)}
     knots.update({at: radius for at, radius in possible.items() if _ordered_with(at, radius, possible)})
-
-
-def interpolate_position(before: Record, after: Record, at: int) -> Point:
-    x, y = before["position"]
-    fraction = (at - before["time_ms"]) / (after["time_ms"] - before["time_ms"])
-    nx, ny = after["position"]
-    return x + fraction * (nx - x), y + fraction * (ny - y)
 
 
 def _preferred(before: Record, after: Record | None, at: int) -> ContactPoint:

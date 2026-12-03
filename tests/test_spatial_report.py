@@ -8,6 +8,13 @@ from raid_analysis.reporting.map_geometry import Circle, disputed_cast_events
 from raid_analysis.reporting.spatial_report import diagram_styles, mechanic_diagram
 
 
+def map_frames(html):
+    # Read the sibling frames after the controls, expanding the valueless HTML attribute for XML.
+    start = html.index('<div class="map-frame"')
+    body = html[start:html.rindex("</details>")].replace(" data-has-outcome ", ' data-has-outcome="" ')
+    return ElementTree.fromstring(f"<root>{body}</root>").findall("div[@class='map-frame']")
+
+
 def only(parent, path):
     child, = parent.findall(path)
     return child
@@ -102,7 +109,7 @@ class SpatialReportTests(unittest.TestCase):
         self.assertIn("Player timing also fits.", html)
         self.assertIn("No usable position sample for Cloud Fen.", html)
         self.assertIn("Estimated start of expansion.", html)
-        self.assertIn("Spark #2 · Pulse at (100, 160) · event 47", html)
+        self.assertEqual(dots[1].get("data-source"), "9")
 
     def test_event_alerts_require_a_lethal_packet_a_new_death_or_an_evidenced_early_resolution(self):
         self.result["overlaps"] = [{
@@ -372,7 +379,6 @@ class SpatialReportTests(unittest.TestCase):
         self.assertAlmostEqual(float(add["r"]), 134 * 30 / 70, delta=0.01)
         self.assertAlmostEqual(float(add["cy"]), 160 + 134 * 40 / 70, delta=0.01)
         self.assertEqual(add["data-event"], "46")
-        self.assertIn("Trial/fight 1/event 21", html)
         self.assertIn("Pulse · AoE reach unknown", html)
 
     def test_sequence_viewport_fits_the_outer_rims_and_ignores_undisplayed_positions(self):
@@ -502,7 +508,7 @@ class SpatialReportTests(unittest.TestCase):
         caption = ElementTree.fromstring(re.findall(r"<figcaption>.*?</figcaption>", html)[0])
         keys = {s.get("class"): s.text for s in caption.findall("div/span")}
         self.assertEqual(keys["origin-key"], "Watcher")
-        self.assertIn("Watcher (actor 4) · Beacon origin", html)
+        self.assertIn("Watcher (actor 4) · Beacon at 0:04.000", html)
         self.assertEqual(keys["aoe-key"], "AoE estimate")
         self.assertEqual(keys["dodge-key"], "Possible dodge")
         self.assertEqual(keys["disputed-key map-log-only"], "Position mismatch")
@@ -579,9 +585,7 @@ class SpatialReportTests(unittest.TestCase):
         self.assertNotIn('data-time-ms="4300"', html)
         self.assertNotIn("map-packet-jump", html)
         self.assertIn("Damage +0.300 s", html)
-        self.assertIn("simultaneous coordinates disagree across events 12, 14", html)
-        self.assertIn("applied damage target position (125, 200)", html)
-        self.assertIn("calculated damage on River Vale · target position (98, 200)", html)
+        self.assertIn("simultaneous coordinates disagree", html)
 
         # If the receipt shares a genuine milestone, the crosshair belongs to that exact time.
         self.finding["onset_ms"] = 4300
@@ -596,7 +600,9 @@ class SpatialReportTests(unittest.TestCase):
         self.assertNotIn("Simultaneous", captions[0].findtext("p", ""))
         details = [ElementTree.fromstring(s) for s in re.findall(
             r'<div class="map-diagnostics map-log-only">.*?</div>', html)]
-        self.assertIn("Damage landed 0.300 s after cast at 0:04.000.", "".join(details[1].itertext()))
+        receipt = "".join(details[1].itertext())
+        self.assertIn("Damage landed 0.300 s after cast at 0:04.000.", receipt)
+        self.assertIn("simultaneous coordinates disagree across events 12, 14", receipt)
         self.assertIsNone(plots[1].find(".//circle[@class='map-dot']"))
         self.assertIsNone(plots[1].find(".//circle[@class='map-aoe']"))
         self.assertNotIn("map-packet-jump", html)
@@ -694,10 +700,10 @@ class SpatialReportTests(unittest.TestCase):
         self.assertIn("Provisional AoE edge 10.0–20.0 log units", html)
         self.assertIn("in the uncertain edge band · Ash &lt;Test&gt;", html)
         self.assertNotIn("map-warning-summary", html)
-        self.assertIn("Trial/fight 4/event 31", html)
 
         cast["footprint"].update(observed_reach=None, hit_count=0, pull_count=0)
-        self.assertIn("no hit had a usable position at cast time", mechanic_diagram(self.finding, self.result, 0))
+        wave = map_frames(mechanic_diagram(self.finding, self.result, 0))[0]
+        self.assertEqual(only(wave, ".//circle[@class='map-aoe-band anchor-aoe']").get("data-outer-r"), "67.00")
 
         # The farthest hit is inside. The nearest non-recipient is outside. A
         # reversed packet fails on both bounds; the mid-band player stays undecided.
@@ -727,10 +733,10 @@ class SpatialReportTests(unittest.TestCase):
         original = only(plot, "g[@data-player='1']/g[@class='map-log-only']/circle[@class='map-dot']")
         self.assertNotEqual(original.get("cx"), estimated.get("cx"))
         self.assertIn("1 at frame time, 1 interpolated", html)
-        self.assertIn("heal tick, target coordinates", html)
-        self.assertIn("calculateddamage, source coordinates", html)
+        marker = only(plot, "g[@data-player='1']")
+        self.assertEqual((marker.get("data-event"), marker.get("data-time-ms")), ("101", "5900"))
+        self.assertIn("next sample at 0:06.300", html)
         self.assertIn("Spark · Pulse ×2 resolved · 1 hit on Ash &lt;Test&gt;.", html)
-        self.assertIn('<span class="clock">0:06.487</span> Pulse hit', html)
 
     def test_no_following_coordinate_or_confirmed_damage_leaves_last_sample_and_hit_uncertainty(self):
         frame = self.frames[-1]
@@ -774,24 +780,19 @@ class SpatialReportTests(unittest.TestCase):
         first["hits"][0]["avoidable_evidence"] = evidence
         text = text.replace("River ×2", "River ×2 (1 avoidable hit survived)")
         self.assertEqual(caption_and_alert(), (text + ".", ["map-avoidable-mark"]))
-        html = mechanic_diagram(self.finding, self.result, 0)
-        details, = (s for s in re.findall(r'<details class="map-sources map-log-only">.*?</details>', html)
-                    if "avoided by the party on a matching clear" in s)
-        self.assertIn("Report/fight 7 · event 60 · Report/fight 3 · events 85, 90", details)
         second["hits"][1]["avoidable_evidence"] = ["Report/fight 7/event 62", "Report/fight 3/event 90"]
         self.assertEqual(caption_and_alert(), (text + " (avoidable, survived).", ["map-avoidable-mark"]))
         second["hits"][1]["death_event"] = 70
         wave["health_outcomes"][2].update(death_event=70, death_ms=6800)
         self.assertEqual(caption_and_alert(), (text + " (lethal).", ["map-warning-mark"]))
 
-    def test_wave_preserves_raw_cast_events_and_lists_matching_enemy_rosters_once(self):
+    def test_log_overlay_keeps_cast_markers_without_an_event_list(self):
         first, second = self.frames[-1]["casts"]
         first["roster_evidence"], second["roster_evidence"] = [8, 3, 8], [3, 8]
-        self.result["enemy_names"][9] = "Spark <Test>"
         html = mechanic_diagram(self.finding, self.result, 0)
-        line, = re.findall(r'<li class="map-cast-roster-source">.*?</li>', html)
-        self.assertIn('<span class="clock">0:06.000</span> Spark &lt;Test&gt; · cast events 46, 47.', line)
-        self.assertIn("Absent from this pull’s enemy roster. Listed as hostile in pulls 3, 8 of this report.", line)
-        details = re.findall(r'<details class="map-sources map-log-only">.*?</details>', html)
-        self.assertTrue(all(line not in earlier for earlier in details[:-1]))
-        self.assertIn(line, details[-1])
+        self.assertNotIn("Position samples and events", html)
+        self.assertNotIn("map-sources", html)
+        self.assertIn("Show log positions", html)
+        wave = map_frames(html)[-1]
+        casts = wave.findall(".//g[@class='map-cast']")
+        self.assertEqual([cast.get("data-event") for cast in casts], ["46", "47"])

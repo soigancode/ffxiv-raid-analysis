@@ -121,33 +121,115 @@ class HtmlReportTests(unittest.TestCase):
 
     def test_featured_diagram_follows_the_callout_removal_event(self):
         # Separate applications can end in the same log frame. Time alone cannot select the map.
-        findings = [{"map_frames": [{"removals": [event], "time_ms": 9000}],
+        findings = [{"anchor": {"event": event, "time_ms": 4000},
+                     "map_frames": [{"removals": [event], "time_ms": 9000}],
                      "carriers": [{"removal_event": 30}, {"removal_event": event}]} for event in (10, 20, 30)]
         result = {"radial_findings": findings}
         brief = [BriefEvent(9000, "First callout.", 30), BriefEvent(9000, "Next callout.", 20),
                  BriefEvent(9000, "Missing source."), BriefEvent(9001, "Mismatched timestamp.", 30)]
         with patch("raid_analysis.reporting.html_report.mechanic_diagram", side_effect=["earlier", "other", "closing"]) as draw:
-            featured, others, targets = _pull_diagrams(result, brief)
-        self.assertEqual((featured, others), ("closing", {0: "earlier", 1: "other"}))
+            diagrams, targets = _pull_diagrams(result, brief)
+        self.assertEqual(diagrams, "earlierotherclosing")
         self.assertEqual(targets, {brief[0]: (2, 0), brief[1]: (1, 0)})
         self.assertEqual([call.kwargs["focus_event"] for call in draw.call_args_list], [None, 20, 30])
         self.assertEqual([call.kwargs["initially_open"] for call in draw.call_args_list], [False, False, True])
         findings[0]["map_frames"] = []
-        with patch("raid_analysis.reporting.html_report.mechanic_diagram", side_effect=["first available", "later"]):
-            self.assertEqual(_pull_diagrams(result, []), ("first available", {2: "later"}, {}))
+        with patch("raid_analysis.reporting.html_report.mechanic_diagram", side_effect=["first available", "later"]) as draw:
+            self.assertEqual(_pull_diagrams(result, []), ("first availablelater", {}))
+        self.assertEqual([call.kwargs["initially_open"] for call in draw.call_args_list], [True, False])
+
+    def test_unmapped_wipe_event_leaves_other_named_maps_collapsed(self):
+        anchor = {"event": 10, "ability": 18, "name": "Beacon", "time_ms": 4000,
+                  "source": 4, "instance": 1, "position": [100, 200]}
+        frame = {"time_ms": 4000, "radius": None, "casts": [anchor], "players": [], "removals": []}
+        finding = {"anchor": anchor, "onset_ms": 4250, "map_frames": [frame], "carriers": [],
+                   "status_name": "Mark", "validation": {"player_timer_competitive": False}}
+        result = {"pull": 2, "outcome": "wipe", "encounter": "Arena", "summary": "Wipe.", "deaths": 0,
+                  "wipe_sequence": {"kind": "wipe_call"}, "radial_findings": [finding],
+                  "timeline": [{"kind": "wipe_call", "time_ms": 9500}]}
+        doc = render_report("Sample", ReportReview([result], [], 1))
+        elements = ReportElements()
+        elements.feed(doc)
+        self.assertIn(("mechanic-diagram", False), elements.disclosures)
+        self.assertNotIn(("mechanic-diagram", True), elements.disclosures)
+        self.assertEqual(elements.pulls, {"pull-2": ("details", False)})
+        self.assertLess(doc.index('<span class="clock">0:09.500</span>'), doc.index("<h3>Other mapped mechanics</h3>"))
+        self.assertIn('<summary>Beacon <span class="clock">', doc)
+        self.assertNotIn('class="brief-map-jump"', doc)
+
+        # A cast at the same time as a closing event only matches its own source number.
+        result["wipe_sequence"] = {"kind": "linked_losses"}
+        event = BriefEvent(4000, "Burst hit the party.", cast_event=15)
+        diagrams, targets = _pull_diagrams(result, [event])
+        self.assertEqual(targets, {})
+        self.assertIn('id="map-2-0" class="mechanic-diagram"', diagrams)
+        self.assertNotIn('class="mechanic-diagram" open', diagrams)
+
+    def test_map_headings_use_descending_anchor_times_across_mechanic_types(self):
+        def radial(event, at):
+            anchor = {"event": event, "ability": 18, "name": "Beacon", "time_ms": at,
+                      "source": 4, "instance": 1, "position": [100, 200]}
+            frame = {"time_ms": at, "radius": None, "casts": [anchor], "players": [], "removals": []}
+            return {"anchor": anchor, "onset_ms": at, "map_frames": [frame], "carriers": [],
+                    "status_name": "Mark", "validation": {"player_timer_competitive": False}}
+
+        early = {"event": 15, "time_ms": 2000, "name": "Pulse", "position": [0, 0],
+                 "target_kind": "no_player", "target": -1, "hit_players": 0, "hits": []}
+        late = {**early, "event": 20, "time_ms": 600001}
+        tower = {"name": "Pulse", "anchor": late, "map_frames": [
+            {"kind": "towers", "time_ms": c["time_ms"], "towers": [c], "casts": [c]} for c in (early, late)]}
+        callout = BriefEvent(30001, "First issue.", cast_event=10)
+        result = {"pull": 7, "outcome": "wipe", "radial_findings": [radial(10, 30001), radial(30, 180000)],
+                  "tower_maps": [tower]}
+        diagrams, targets = _pull_diagrams(result, [callout])
+        elements = ReportElements()
+        elements.feed(diagrams)
+        headings = [(path[0], text) for path, summary, text in elements.text_nodes
+                    if summary and len(path) == 1 and text[0].isdigit()]
+        self.assertEqual(headings, [("map-7-2", "10:00.001"), ("map-7-1", "3:00.000"), ("map-7-0", "0:30.001")])
+        self.assertEqual([opened for kind, opened in elements.disclosures if kind == "mechanic-diagram"],
+                         [False, False, True])
+        self.assertEqual(targets[callout], (0, 0))
+
+    def test_tower_callouts_open_the_correct_wave_without_a_peer_comparison(self):
+        first = {"time_ms": 2000, "casts": [{"event": 6}, {"event": 7}]}
+        second = {"time_ms": 6000, "casts": [{"event": 22}, {"event": 23}]}
+        hit = {"time_ms": 6420, "casts": [{"event": 27}], "towers": second["casts"]}
+        brief = [BriefEvent(6000, "Southern cast hit nobody.", cast_event=23, note="Evidence <pair>"),
+                 BriefEvent(6420, "A later hit.", cast_event=27)]
+        result = {"pull": 2, "outcome": "wipe",
+                  "radial_findings": [{"anchor": {"event": 10, "time_ms": 6000}, "map_frames": [second, hit]}],
+                  "tower_maps": [{"anchor": {"event": 6, "time_ms": 2000}, "map_frames": [first, second, hit]}]}
+        old_tower_at_impact = BriefEvent(6420, "Earlier tower.", cast_event=23)
+        with patch("raid_analysis.reporting.html_report.mechanic_diagram", return_value="earlier") as radial, \
+                patch("raid_analysis.reporting.html_report.tower_diagram", return_value="towers") as tower:
+            diagrams, targets = _pull_diagrams(result, [*brief, old_tower_at_impact])
+        self.assertEqual(diagrams, "earliertowers")
+        self.assertEqual(targets, {brief[0]: (1, 1), brief[1]: (1, 2)})
+        self.assertTrue(tower.call_args.kwargs["initially_open"])
+        self.assertEqual(tower.call_args.kwargs["focus_event"], 23)
+        self.assertFalse(radial.call_args.kwargs["initially_open"])
+        line = _brief_row(result, brief[0], targets[brief[0]])
+        self.assertIn('data-time-control="map-2-1-time-1"', line)
+        for row in (line, _brief_row(result, brief[0], None)):
+            self.assertIn("Southern cast hit nobody.", row)
+            self.assertNotIn("<details", row)
+            self.assertNotIn("Evidence", row)
 
     def test_cast_callout_uses_its_own_occurrence_and_an_entire_timed_row_activates_its_frame(self):
         cast = {"event": 32, "time_ms": 4000, "name": "Pulse"}
         events = [BriefEvent(4000, "Possible expanding circle.", cast_event=32),
                   BriefEvent(4500, "River’s removal.", 44), BriefEvent(4000, "No recorded map event.")]
-        earlier = {"anchor": {"event": 10}, "map_frames": [{"time_ms": 4000, "removals": [], "casts": [cast]}]}
+        earlier = {"anchor": {"event": 10, "time_ms": 2000},
+                   "map_frames": [{"time_ms": 4000, "removals": [], "casts": [cast]}]}
         current = {"anchor": cast, "carriers": [{"player": 5, "removal_event": 44}],
                    "map_frames": [{"time_ms": 4000, "removals": [], "casts": [cast]},
                                                    {"time_ms": 4500, "removals": [44], "casts": []}]}
         result = {"pull": 3, "radial_findings": [earlier, current]}
-        with patch("raid_analysis.reporting.html_report.mechanic_diagram", side_effect=["earlier", "current"]):
-            featured, _, targets = _pull_diagrams(result, events)
-        self.assertEqual(featured, "current")
+        with patch("raid_analysis.reporting.html_report.mechanic_diagram", side_effect=["current", "earlier"]) as draw:
+            diagrams, targets = _pull_diagrams(result, events)
+        self.assertEqual(diagrams, "currentearlier")
+        self.assertEqual([call.kwargs["initially_open"] for call in draw.call_args_list], [True, False])
         self.assertEqual(targets, {events[0]: (1, 0), events[1]: (1, 1)})
         row = _brief_row(result, events[1], targets[events[1]])
         self.assertEqual(row, '<li><button type="button" class="brief-map-jump" data-time-control="map-3-1-time-1" '

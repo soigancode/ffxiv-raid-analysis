@@ -283,7 +283,9 @@ class Store:
                 if context is None:
                     unknown += 1
                     continue
-                if row["observation_version"] == engine.OBSERVATION_VERSION:
+                # Formats 22–26 contain the same archive inputs as 27.
+                # Original pages are optional when rebuilding encounter knowledge.
+                if row["observation_version"] in ("22", "23", "24", "25", "26", engine.OBSERVATION_VERSION):
                     observation = json.loads(row["payload"])
                 elif row["generation"] is None:
                     outdated += 1

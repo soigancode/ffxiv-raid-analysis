@@ -10,6 +10,7 @@ Row = tuple[int, int, Record]
 
 # A reading window on either side of each cast, independent of mechanic duration.
 CONTEXT_MS = 10_000
+_IMMUNE_HIT_TYPE = 10
 
 
 def surrounds_origin(offsets: Iterable[tuple[float, float]]) -> bool:
@@ -49,12 +50,75 @@ def coordinates(resources: object) -> list[int | float] | None:
     return point
 
 
+def _record_hit(cast: Record, time: int, number: int, event: Record) -> None:
+    cast["hits"].append([event["targetID"], number])
+    cast.setdefault("hit_times_ms", {})[str(number)] = time
+    amount = event.get("amount")
+    if type(amount) is int and amount >= 0:
+        cast.setdefault("hit_amounts", {})[str(number)] = amount
+    position = coordinates(event.get("targetResources"))
+    if position is not None:
+        cast.setdefault("hit_coordinates", {})[str(number)] = {"position": position}
+
+
+def _pending_receipt(cast: Record, player: int, at: int, calculations: dict[int, list[Row]]) -> bool:
+    expected = max(int(cast["target"] == player), len(calculations.get(player, [])))
+    applied = sum(p == player and cast["hit_times_ms"][str(n)] <= at for p, n in cast["hits"])
+    return applied < expected
+
+
+def _snapshot_receipts(rows: list[Row], loose: list[Row], casts: list[Record],
+                       calculations: dict[int, dict[int, list[Row]]]) -> set[int]:
+    """An immune application can repeat both actors' full snapshots immediately after the cast."""
+    zeros = [r for r in loose if r[2]["type"] == "damage" and r[2].get("hitType") == _IMMUNE_HIT_TYPE
+             and type(r[2].get("amount")) is int and r[2]["amount"] == 0]
+    if not zeros:
+        return set()
+    before = {n - 1 for _, n, _ in zeros}
+    originals = {n: (at, e) for at, n, e in rows if n in before and e["type"] == "cast" and not e.get("simulated")}
+    families: dict[tuple[int, int], list[Record]] = defaultdict(list)
+    for cast in casts:
+        families[cast["source"], cast["ability"]].append(cast)
+    repeats = Counter((at, e["sourceID"], e["abilityGameID"], e["targetID"]) for at, _, e in loose)
+    linked = set()
+    for at, n, e in zeros:
+        original = originals.get(n - 1)
+        if original is None or original[0] != at:
+            continue
+        previous = original[1]
+        source, ability, player = e["sourceID"], e["abilityGameID"], e["targetID"]
+        keys = ("sourceID", "sourceInstance", "abilityGameID", "targetID", "targetInstance")
+        if (type(previous.get("packetID")) is not int or any(previous.get(k) != e.get(k) for k in keys)
+                or repeats[at, source, ability, player] != 1
+                or any(coordinates(e.get(side)) is None or e[side] != previous.get(side)
+                       for side in ("sourceResources", "targetResources"))):
+            continue
+        instance = e.get("sourceInstance")
+        track = [c for c in families[source, ability] if c["instance"] in (None, instance) or instance is None]
+        simultaneous = [c for c in track if c["time_ms"] == at]
+        if len(simultaneous) != 1:
+            continue
+        cast = simultaneous[0]
+        if (cast["hit_players"] is None or calculations.get(cast["event"], {}).get(player)
+                or any(p == player for p, _ in cast["hits"])):
+            continue
+        # A previous cast may still be awaiting damage for this player. Its delayed
+        # application must not be mistaken for an immediate receipt on a new cast.
+        if any(c["time_ms"] < at and _pending_receipt(c, player, at, calculations.get(c["event"], {}))
+               for c in track):
+            continue
+        _record_hit(cast, at, n, e)
+        cast["hit_coordinates"][str(n)]["link_basis"] = "cast_snapshot"
+        linked.add(n)
+    return linked
+
+
 def resolved_casts(rows: list[Row], players: set[int], enemies: set[int]) -> list[Record]:
     casts: list[Record] = []
     by_packet: dict[tuple, list[Record]] = defaultdict(list)
     damage: list[Row] = []
     calculations: dict[int, dict[int, list[Row]]] = defaultdict(lambda: defaultdict(list))
-    no_packet: dict[tuple, dict[int | None, int]] = defaultdict(dict)
+    loose: list[Row] = []
     for time, number, event in rows:
         source, ability = event.get("sourceID"), event.get("abilityGameID")
         if source not in enemies or type(ability) is not int or event.get("simulated"):
@@ -62,7 +126,7 @@ def resolved_casts(rows: list[Row], players: set[int], enemies: set[int]) -> lis
         packet, instance = event.get("packetID"), event.get("sourceInstance")
         if event["type"] == "cast":
             cast = {"time_ms": time, "event": number, "source": source, "instance": instance,
-                    "ability": ability, "packet": packet,
+                    "ability": ability, "packet": packet, "target": event.get("targetID"),
                     "position": coordinates(event.get("sourceResources")), "hits": [],
                     "hit_players": 0 if players and type(packet) is int else None}
             casts.append(cast)
@@ -72,8 +136,7 @@ def resolved_casts(rows: list[Row], players: set[int], enemies: set[int]) -> lis
             if type(packet) is int:
                 damage.append((time, number, event))
             else:
-                # Without a packet this hit cannot be assigned to a specific earlier cast.
-                no_packet[source, ability][instance] = time
+                loose.append((time, number, event))
 
     for time, number, event in damage:
         key = (event["sourceID"], event["abilityGameID"], event["packetID"])
@@ -86,17 +149,16 @@ def resolved_casts(rows: list[Row], players: set[int], enemies: set[int]) -> lis
             if event["type"] == "calculateddamage":
                 calculations[cast["event"]][player].append((time, number, event))
             else:
-                cast["hits"].append([player, number])
-                cast.setdefault("hit_times_ms", {})[str(number)] = time
-                amount = event.get("amount")
-                if type(amount) is int and amount >= 0:
-                    cast.setdefault("hit_amounts", {})[str(number)] = amount
-                position = coordinates(event.get("targetResources"))
-                if position is not None:
-                    cast.setdefault("hit_coordinates", {})[str(number)] = {"position": position}
+                _record_hit(cast, time, number, event)
         else:
             for cast in candidates:
                 cast["hit_players"] = None
+    resolved = _snapshot_receipts(rows, loose, casts, calculations)
+    no_packet: dict[tuple, dict[tuple[int | None, int], tuple[int, int]]] = defaultdict(dict)
+    for time, number, event in loose:
+        if number not in resolved:
+            family = event["sourceID"], event["abilityGameID"]
+            no_packet[family][event.get("sourceInstance"), event["targetID"]] = (time, number)
     for cast in casts:
         unidentified = no_packet.get((cast["source"], cast["ability"]), {})
         players_hit = Counter(player for player, _ in cast["hits"])
@@ -111,9 +173,16 @@ def resolved_casts(rows: list[Row], players: set[int], enemies: set[int]) -> lis
                     detail = cast.setdefault("hit_coordinates", {}).setdefault(str(number), {})
                     detail["calculated"] = {"event": event_number, "time_ms": time,
                                             "position": coordinates(event.get("targetResources"))}
-        if (targets.keys() - players_hit.keys() or
-                any((instance is None or cast["instance"] in (None, instance)) and cast["time_ms"] <= at
-                    for instance, at in unidentified.items())):
+        # Retain who could have an unlinked receipt. A packetless hit can be
+        # ambiguous for its own recipient without making another player a potential
+        # recipient. Keep ordinary hit counts conservative for every existing caller.
+        unresolved = {player: targets[player][0][1] for player in targets.keys() - players_hit.keys()}
+        for (instance, player), (at, n) in unidentified.items():
+            if (instance is None or cast["instance"] in (None, instance)) and cast["time_ms"] <= at:
+                unresolved.setdefault(player, n)
+        if unresolved:
+            if cast["hit_players"] is not None:
+                cast["unresolved_recipients"] = [[player, unresolved[player]] for player in sorted(unresolved)]
             cast["hit_players"] = None
         elif cast["hit_players"] is not None:
             cast["hit_players"] = len(players_hit)

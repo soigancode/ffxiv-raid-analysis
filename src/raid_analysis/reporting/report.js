@@ -1,25 +1,21 @@
 const firstMaps = new WeakMap();
 let anchoredPull = null;
 
-function featureMap(pull, map) {
-    const current = pull.querySelector(".pull-body > .mechanic-diagram");
-    if (current === map) return;
-    current.open = false;
-    current.before(map);
+function closeOtherMaps(pull, map) {
+    for (const other of pull.querySelectorAll(".pull-body > .mechanic-diagram[open]")) {
+        if (other !== map) other.open = false;
+    }
 }
 
 function showFirstIssue(pull) {
     const map = firstMaps.get(pull);
-    if (map) {
-        featureMap(pull, map);
-        map.open = true;
-        map.querySelector(".map-time[checked]").checked = true;
-    }
+    closeOtherMaps(pull, map);
+    if (!map) return;
+    map.open = true;
+    map.querySelector(".map-time[checked]").checked = true;
 }
 
-const geometryLink = document.querySelector(".geometry-notice a");
-const geometryControl = geometryLink && document.getElementById(geometryLink.hash.slice(1));
-let openingGeometryPull = null;
+let openingLinkedPull = null;
 
 function selectMapControl(control) {
     for (let section = control.closest("details"); section; section = section.parentElement.closest("details")) {
@@ -34,7 +30,7 @@ document.addEventListener("click", event => {
     const control = document.getElementById(jump.dataset.timeControl);
     if (!control) return;
     const pull = jump.closest(".pull");
-    featureMap(pull, control.closest(".mechanic-diagram"));
+    closeOtherMaps(pull, control.closest(".mechanic-diagram"));
     selectMapControl(control);
     const frame = document.getElementById(control.getAttribute("aria-controls"));
     frame.focus({preventScroll: true});
@@ -45,40 +41,35 @@ document.addEventListener("click", event => {
     pull.scrollIntoView({block: "start"});
 });
 
-function showGeometryFrame() {
-    if (!geometryControl) return;
-    const map = geometryControl.closest(".mechanic-diagram");
+function showLinkedFrame() {
+    const control = document.getElementById(location.hash.slice(1));
+    if (!control?.matches("input.map-time")) return;
+    const map = control.closest(".mechanic-diagram");
     const pull = map.closest(".pull");
-    if (!pull.open) openingGeometryPull = pull;
-    featureMap(pull, map);
-    selectMapControl(geometryControl);
+    if (!pull.open) openingLinkedPull = pull;
+    closeOtherMaps(pull, map);
+    selectMapControl(control);
     map.querySelector(".map-view-switch input").checked = true;
 }
 
-if (geometryLink) {
-    geometryLink.addEventListener("click", showGeometryFrame);
-    window.addEventListener("hashchange", () => {
-        if (geometryLink.hash === location.hash) showGeometryFrame();
-    });
-}
+window.addEventListener("hashchange", showLinkedFrame);
 
 const pulls = document.querySelectorAll("details.pull");
 for (const pull of pulls) {
-    firstMaps.set(pull, pull.querySelector(".pull-body > .mechanic-diagram"));
+    firstMaps.set(pull, pull.querySelector(".pull-body > .mechanic-diagram[open]"));
     pull.addEventListener("toggle", () => {
         if (!pull.open && anchoredPull === pull) {
             anchoredPull = null;
             document.body.style.removeProperty("min-height");
         }
-        if (openingGeometryPull === pull) openingGeometryPull = null;
+        if (openingLinkedPull === pull) openingLinkedPull = null;
         else if (pull.open) showFirstIssue(pull);
     });
 }
 
 window.addEventListener("pageshow", () => {
-    // Honour a link directly to a cast with conflicting position samples.
     if (location.hash) {
-        if (geometryLink?.hash === location.hash) showGeometryFrame();
+        showLinkedFrame();
         return;
     }
     for (const pull of pulls) {

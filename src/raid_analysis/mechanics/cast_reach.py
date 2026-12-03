@@ -6,40 +6,27 @@ from math import hypot
 from typing import Any
 
 from .cast_context import Row, primary_casts, surrounds_origin
-from .cast_positions import STATIONARY_WINDOW_MS, cast_positions
+from .cast_positions import STATIONARY_WINDOW_MS, CastPosition
 from .overlap import compatible_peers
-from .radial_evidence import Position
 
 Record = dict[str, Any]
 
 
-def cast_reach_samples(rows: list[Row], positions: dict[int, list[Position]], casts: list[Record],
-                       health: dict[int, list[Record]], deaths: list[Record]) -> tuple[list[Record], list[Record], list[Record]]:
+def cast_reach_samples(
+    rows: list[Row], casts: list[Record], snapshots: dict[int, list[CastPosition]],
+) -> tuple[list[Record], list[Record], list[Record]]:
     """Compare recorded cast recipients with positioned live non-recipients at the same timestamp."""
     positive = {n for _, n, e in rows if e["type"] == "damage" and (e.get("amount") or 0) > 0}
-    lethal = {n for _, n, e in rows if n in positive and (e.get("overkill") or 0) > 0}
-    source_points = defaultdict(set)
-    times = set()
-    for cast in casts:
-        if cast["position"] is not None:
-            at = cast["time_ms"]
-            source_points[cast["source"], cast["instance"], at].add(tuple(cast["position"]))
-            if cast["hit_players"] is not None or cast["hits"]:
-                times.add(at)
-    if not times:
-        return [], [], []
-    readings = cast_positions(times, positions, health, deaths, lethal)
     hits, misses, stationary = [], [], []
     for cast in casts:
-        at = cast["time_ms"]
-        origins = source_points.get((cast["source"], cast["instance"], at))
-        if cast["position"] is None or not origins or len(origins) != 1:
+        readings = snapshots.get(cast["event"])
+        if not readings:
             continue
         target_events: dict[int, list[int]] = defaultdict(list)
         for player, number in cast["hits"]:
             target_events[player].append(number)
         cx, cy = cast["position"]
-        for reading in readings[at]:
+        for reading in readings:
             damage = target_events.get(reading.player, [])
             if damage and (len(damage) != 1 or damage[0] not in positive):
                 continue

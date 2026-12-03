@@ -14,8 +14,8 @@ def cast(at, packet, **fields):
     return event("cast", at, packet, **fields)
 
 
-def damage(at, packet, player, **fields):
-    return event("damage", at, packet, targetID=player, amount=50, **fields)
+def damage(at, packet, player, *, amount=50, **fields):
+    return event("damage", at, packet, targetID=player, amount=amount, **fields)
 
 
 def extract(events, players=(1, 2)):
@@ -25,6 +25,53 @@ def extract(events, players=(1, 2)):
 
 
 class CastContextTests(unittest.TestCase):
+    def test_adjacent_zero_application_with_both_cast_snapshots_has_one_recipient(self):
+        snapshots = {"sourceInstance": 4, "sourceResources": {"x": 10, "y": 20, "hitPoints": 99},
+                     "targetResources": {"x": 12, "y": 24, "hitPoints": 100}}
+        report = {"code": "Example", "startTime": 500_000, "masterData": {
+            "abilities": [{"gameID": 31, "name": "Pulse"}], "actors": [{"id": n, "subType": "Monk"} for n in (1, 2)]}}
+        fight = {"id": 1, "encounterID": 15, "difficulty": 7, "hasEcho": False, "kill": False, "inProgress": False,
+                 "startTime": 0, "endTime": 5000, "friendlyPlayers": [1, 2], "size": 2, "enemyNPCs": [{"id": 60}]}
+        earlier, current = observe(report, fight, [
+            cast(100, 91, targetID=2, sourceInstance=4), damage(240, 91, 2, sourceInstance=4, absorbed=50, amount=0),
+            cast(2000, 93, targetID=1, **snapshots), damage(2000, None, 1, **snapshots, amount=0, hitType=10)
+        ])["resolved_casts"]
+        self.assertEqual((earlier["hit_players"], earlier["hits"]), (1, [[2, 2]]))
+        self.assertEqual(earlier["hit_amounts"], {"2": 0})
+        self.assertEqual((current["hit_players"], current["hits"]), (1, [[1, 4]]))
+        self.assertEqual(current["hit_times_ms"], {"4": 2000})
+        self.assertEqual(current["hit_amounts"], {"4": 0})
+        self.assertEqual(current["hit_coordinates"], {"4": {"position": [12, 24], "link_basis": "cast_snapshot"}})
+
+    def test_packetless_application_needs_a_unique_complete_cast_snapshot(self):
+        readings = {"sourceInstance": 4, "sourceResources": {"x": 10, "y": 20},
+                    "targetResources": {"x": 12, "y": 24, "hitPoints": 100}}
+        current = cast(2000, 93, targetID=1, **readings)
+        zero = damage(2000, None, 1, **readings, amount=0, hitType=10)
+        for label, sequence in {
+            "different target HP": [current, {**zero, "targetResources": {**readings["targetResources"], "hitPoints": 50}}],
+            "missing caster position": [current, {**zero, "sourceResources": None}],
+            "different recipient": [current, {**zero, "targetID": 2}],
+            "different target instance": [{**current, "targetInstance": 1}, {**zero, "targetInstance": 2}],
+            "later damage": [current, {**zero, "timestamp": 2001}],
+            "positive damage": [current, {**zero, "amount": 1}],
+            "explicit miss": [current, {**zero, "hitType": 0}],
+            "unknown hit type": [current, {**zero, "hitType": None}],
+            "calculation alone": [current, {**zero, "type": "calculateddamage"}],
+            "intervening row": [current, event("heal", 2000, 99), zero],
+            "duplicate loose application": [current, zero, zero],
+            "coincident casts": [current, zero, {**current, "packetID": 95}],
+            "ambiguous source instance": [current, zero, {**current, "sourceInstance": None}],
+            "earlier unfulfilled target": [cast(1100, 90, targetID=1, sourceInstance=4), current, zero],
+            "earlier unmatched calculation": [cast(1100, 90, targetID=-1, sourceInstance=4),
+                                               event("calculateddamage", 1100, 90, targetID=1, sourceInstance=4),
+                                               current, zero],
+        }.items():
+            with self.subTest(case=label):
+                result = next(c for c in extract(sequence) if c["packet"] == 93)
+                self.assertIsNone(result["hit_players"])
+                self.assertEqual(result["hits"], [])
+
     def test_target_coordinates_from_a_unique_calculation_and_its_later_damage(self):
         source = {"x": 80, "y": 90}
         group = extract([

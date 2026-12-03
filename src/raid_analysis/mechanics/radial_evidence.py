@@ -126,14 +126,26 @@ def party_map_windows(episodes: list[Record]) -> list[tuple[int, int]]:
 
 
 def map_position_history(positions: dict[int, list[Position]], players: set[int],
-                         windows: list[tuple[int, int]]) -> dict[str, list[Record]]:
-    """Keep party positions through the cast window, including the last reading before it."""
-    if not windows:
+                         windows: list[tuple[int, int]], cast_times: tuple[int, ...] = ()) -> dict[str, list[Record]]:
+    """Keep continuous episode windows and the original brackets of individual cast frames."""
+    if not windows and not cast_times:
         return {}
     history = {}
     for player in sorted(players):
         samples = positions.get(player, [])
         frames: dict[int, Record] = {}
+        # Sparse tower snapshots need only the adjacent timestamp groups. A
+        # whole trajectory between two tower waves can span unrelated mechanics.
+        brackets = set()
+        for at in cast_times:
+            right = bisect_right(samples, at, key=itemgetter(0))
+            if right:
+                brackets.add(samples[right - 1][0])
+            if right < len(samples) and samples[right][0] <= at + CONTEXT_MS:
+                brackets.add(samples[right][0])
+        for at in brackets:
+            points, conflicts = _trajectory(samples, at, at, set(), for_map=True)
+            frames[at] = (points or conflicts)[0]
         for start, end in windows:
             prior = bisect_left(samples, start, key=itemgetter(0))
             if prior:

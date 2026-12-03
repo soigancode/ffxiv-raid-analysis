@@ -7,7 +7,7 @@ from hashlib import sha256
 from html import escape
 from importlib.resources import files
 
-from ..service import Record, ReportReview, wipe_coverage
+from ..service import Record, ReportReview
 from .brief import BriefEvent, pull_brief
 from .encounter_history import history_lines
 from .exports import REPORT_PROLOGUE
@@ -15,6 +15,7 @@ from .map_geometry import frame_events, mechanic_steps
 from .report_icon import raid_icon_uri
 from .spatial_report import diagram_styles, mechanic_diagram
 from .time_format import elapsed_clock as _clock
+from .tower_report import tower_diagram
 
 
 _OUTCOMES = {"wipe": "Wipe", "clear": "Clear", "incomplete": "Incomplete", "unknown": "Unknown"}
@@ -35,14 +36,16 @@ def _report_time(milliseconds: int | None) -> str:
             f'{local:%d %b %Y, %H:%M} {zone}</time>')
 
 
-def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[int, str], dict[BriefEvent, tuple[int, int]]]:
-    """Place the first matched map below the brief and resolve each line to its original event."""
+def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[BriefEvent, tuple[int, int]]]:
+    """List maps by their displayed timestamps and link each callout to its original frame."""
     matches: dict[BriefEvent, dict[int, int]] = {}
-    findings = result.get("radial_findings", [])
+    radial = result.get("radial_findings", [])
+    findings = [*radial, *result.get("tower_maps", [])]
     callouts = frozenset((e.time_ms, e.source_event) for e in brief if e.source_event is not None)
     available = []
     for index, finding in enumerate(findings):
-        steps = mechanic_steps(finding, callouts)
+        steps = (mechanic_steps(finding, callouts) if index < len(radial)
+                 else dict(enumerate(finding["map_frames"])))
         if steps:
             available.append(index)
         for step, frame in steps.items():
@@ -51,26 +54,38 @@ def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[i
                 if event.time_ms == frame["time_ms"] and event.source_event in sources:
                     matches.setdefault(event, {})[index] = step
     if not available:
-        return "", {}, {}
+        return "", {}
     featured = None
     targets = {}
     for event in brief:
         if candidates := matches.get(event):
-            # A cast can appear in another mechanic's tail. Prefer its own occurrence,
-            # then the featured map if it contains the same original event.
-            index = min(candidates, key=lambda i: (findings[i].get("anchor", {}).get("event") != event.source_event,
-                                                   i != featured, i))
+            # Every cast on a tower map belongs to that sequence. Radial maps
+            # also include nearby casts, so prefer an event's own map.
+            index = min(candidates, key=lambda i: (
+                i < len(radial) and findings[i].get("anchor", {}).get("event") != event.source_event,
+                i != featured, i))
             targets[event] = (index, candidates[index])
             if featured is None:
                 featured = index
-    if featured is None:
+    has_wipe_finding = result.get("outcome") == "wipe" and (
+        brief or result.get("wipe_sequence") or result.get("root_cause")
+        or result.get("terminal_event") or result.get("wipe_called"))
+    if featured is None and not has_wipe_finding:
         featured = available[0]
-    diagrams = {}
-    for index in available:
+    diagrams = []
+    if featured is None:
+        diagrams.append("<h3>Other mapped mechanics</h3>")
+    # Keep the original indices in map IDs so links still identify the same occurrence.
+    for index in sorted(available, key=lambda i: findings[i]["anchor"]["time_ms"], reverse=True):
         focus_event = next((event.source_event for event, (i, _) in targets.items() if i == index), None)
-        diagrams[index] = mechanic_diagram(findings[index], result, index, focus_event=focus_event,
-                                          callouts=callouts, initially_open=index == featured)
-    return diagrams.pop(featured), diagrams, targets
+        if index < len(radial):
+            diagram = mechanic_diagram(findings[index], result, index, focus_event=focus_event,
+                                      callouts=callouts, initially_open=index == featured)
+        else:
+            diagram = tower_diagram(findings[index], result, index, focus_event=focus_event,
+                                    initially_open=index == featured)
+        diagrams.append(diagram)
+    return "".join(diagrams), targets
 
 
 def _brief_row(result: Record, event: BriefEvent, target: tuple[int, int] | None) -> str:
@@ -95,10 +110,10 @@ def _pull(result: Record) -> str:
     duration_label = _clock(duration) if duration is not None else "—"
     deaths = result["deaths"]
     deaths_label = str(int(deaths)) if deaths is not None else "Unknown"
-    featured, other_diagrams, targets = _pull_diagrams(result, lines)
+    diagrams, targets = _pull_diagrams(result, lines)
     points = "".join(_brief_row(result, event, targets.get(event)) for event in lines)
     brief = f'<ul class="pull-brief" role="list">{points}</ul>' if points else ""
-    contents = brief + featured + "".join(other_diagrams.values())
+    contents = brief + diagrams
     if history := result.get("encounter_history"):
         items = "".join(f"<li>{escape(line)}</li>" for line in history_lines(history))
         contents += (f'<details class="encounter-history"><summary>Encounter knowledge</summary>'
@@ -135,9 +150,6 @@ def _statistics(review: ReportReview) -> str:
         if counts[outcome]:
             description = "still in progress" if outcome == "incomplete" else "with unknown outcome"
             notes.append(f'{counts[outcome]} {description}')
-    coverage = wipe_coverage(results)
-    if coverage:
-        notes.append(escape(coverage))
     context = f'<p class="scope">{" · ".join(notes)}</p>' if notes else ""
     return f'<dl class="stats">{"".join(cells)}</dl>{context}'
 
@@ -216,12 +228,6 @@ def render_report(code: str, review: ReportReview, *, selected_pull: int | None 
     if review.unavailable:
         ids = ", ".join(str(int(pull)) for pull in review.unavailable)
         unavailable = f'<p class="notice">Evidence is unavailable for pulls {ids}.</p>'
-    notice = review.geometry_notice(selected_pull)
-    geometry = ""
-    if notice:
-        geometry = ('<details class="geometry-details"><summary>AoE sampling details</summary>'
-                    f'<p class="geometry-notice">{escape(notice.summary)} '
-                    f'<a href="#{notice.control}">{escape(notice.link_text)}</a></p></details>')
     script = files("raid_analysis.reporting").joinpath("report.js").read_text(encoding="utf-8")
     script_hash = b64encode(sha256(script.encode("utf-8")).digest()).decode("ascii")
     return f"""{REPORT_PROLOGUE}<html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -231,5 +237,5 @@ def render_report(code: str, review: ReportReview, *, selected_pull: int | None 
 <header><div class="wrap masthead"><span class="brand"><img src="{raid_icon_uri()}" width="25" height="25" alt="">FFXIV Raid Analysis</span>{snapshot}</div></header>
 <main class="wrap"><div class="heading"><div><h1>{heading}</h1>
 <p class="source"><span>FF Logs report <code>{code_text}</code></span> <span>{_report_time(review.report_start_ms)}</span></p></div>{jump}</div>
-{_statistics(review)}{unavailable}{pull_list}{geometry}</main>
+{_statistics(review)}{unavailable}{pull_list}</main>
 <footer class="wrap">{_revisions(review.results)}<div>FINAL FANTASY XIV © SQUARE ENIX</div></footer><script>{script}</script></body></html>"""

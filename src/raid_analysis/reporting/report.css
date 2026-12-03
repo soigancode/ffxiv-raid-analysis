@@ -44,9 +44,6 @@ a { color: var(--gold); text-underline-offset: .16em; }
 .stats small { color: var(--muted); font-size: .74rem; }
 .scope, .notice { margin: .3rem 0; }
 .notice { color: var(--gold); font-size: .85rem; }
-.geometry-details { margin: .6rem 0; color: var(--muted); font-size: .8rem; }
-.geometry-details summary { width: fit-content; }
-.geometry-notice { margin: .25rem 0; }
 .pull-grid {
     display: grid; grid-template-columns: 5.1rem clamp(7rem, 15%, 11rem) minmax(0, 1fr) 3.6rem 4.3rem;
     column-gap: .75rem; align-items: baseline; padding-inline: .65rem;
@@ -153,13 +150,15 @@ footer.wrap { margin-block: .85rem; padding-top: .5rem; border-top: 1px solid va
 .map-time:focus-visible + span { outline: 2px solid var(--gold); outline-offset: 1px; }
 .map-frame { display: none; min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .map-arena {
-    display: grid; grid-template-columns: minmax(0, 18rem) minmax(0, 1fr);
-    grid-template-areas: "plot party" "legend legend"; column-gap: .75rem;
-    align-items: start; margin: 0; min-width: 0;
+    --plot-width: 18rem; --party-gap: .75rem;
+    display: flow-root; margin: 0; min-width: 0;
 }
-.map-arena > .map-plot { grid-area: plot; }
-.map-arena > .map-readout { grid-area: party; }
-.map-arena > figcaption { grid-area: legend; }
+.map-arena > .map-plot { float: left; width: min(100%, var(--plot-width)); }
+.map-arena > .map-readout {
+    float: right; width: calc(100% - var(--plot-width) - var(--party-gap)); margin-left: var(--party-gap);
+}
+/* The legend starts below the plot. A taller party list still occupies the right column. */
+.map-arena > figcaption { clear: left; display: flow-root; overflow-wrap: anywhere; }
 .map-arena .map-geometry-note { margin: .18rem 0 0; color: var(--muted); font-size: .76rem; line-height: 1.35; }
 .map-view-switch { display: inline-flex; align-items: center; gap: .3rem; margin: 0 .75rem .35rem 0; color: var(--muted); font-size: .76rem; cursor: pointer; }
 .map-view-switch input { margin: 0; accent-color: var(--map-front); }
@@ -171,6 +170,15 @@ footer.wrap { margin-block: .85rem; padding-top: .5rem; border-top: 1px solid va
 .map-ruled-out { display: none; }
 .map-guides { fill: none; stroke: var(--line); stroke-dasharray: 2 5; }
 .map-origin { fill: none; stroke: var(--gold); stroke-width: 2.4; }
+.tower-radius-band { fill: none; stroke: var(--map-front); stroke-opacity: .32; pointer-events: none; }
+.tower-centre { fill: none; stroke: var(--map-front); stroke-width: 2; }
+.tower-centre[data-target-kind="no_player"] { stroke: var(--map-ending); }
+.tower-centre[data-target-kind="no_player"] circle { stroke-dasharray: 4 2; }
+.tower-centre:is([data-target-kind="unknown"], [data-target-kind="other"]) { stroke: var(--muted); }
+.tower-centre[data-earlier] { opacity: .7; }
+.tower-centre text { fill: var(--ink); stroke: #101821; paint-order: stroke; stroke-width: 3px; font: bold 10px system-ui, sans-serif; }
+.tower-caption { margin: .15rem 0; color: var(--muted); font-size: .79rem; }
+.tower-caption span + span::before { content: " · "; padding-inline: .15rem; }
 .map-front { fill: none; stroke: var(--map-front); stroke-width: 2; stroke-dasharray: 6 4; }
 .map-front.map-replay-only { stroke-dasharray: none; stroke-width: 1.5; pointer-events: none; }
 .map-aoe { stroke: var(--map-cast); fill: var(--map-cast); fill-opacity: .065; stroke-width: 1.4; stroke-dasharray: 3 3; }
@@ -204,7 +212,6 @@ footer.wrap { margin-block: .85rem; padding-top: .5rem; border-top: 1px solid va
 .map-readout { min-width: 0; container-type: inline-size; overflow-wrap: anywhere; }
 .map-moment { margin: 0; font-weight: 600; }
 .map-moment .clock { margin-right: .25rem; }
-.map-sources ul { list-style: none; padding: 0; margin: .35rem 0; }
 .map-roster {
     --hp-width: 13%; --timer-columns: 23%;
     display: grid; grid-template-columns: minmax(0, 1fr) var(--hp-width) var(--timer-columns);
@@ -236,11 +243,13 @@ footer.wrap { margin-block: .85rem; padding-top: .5rem; border-top: 1px solid va
 .map-member.ending .map-status { color: var(--map-ending); }
 .map-diagnostics { overflow-wrap: anywhere; }
 .map-diagnostics .map-note { margin: .25rem 0; }
-.map-sources { color: var(--muted); font-size: .76rem; }
-.map-sources summary { width: fit-content; }
 .map-legend { display: flex; flex-wrap: wrap; gap: .08rem .7rem; margin: .25rem 0 0; font-size: .75rem; }
 .map-legend span::before { display: inline-block; width: .8rem; margin-right: .25rem; text-align: center; }
 .origin-key::before { content: "◇"; color: var(--gold); }
+.tower-key::before, .tower-empty-key::before, .tower-unknown-key::before { content: "⌖"; color: var(--map-front); }
+.tower-empty-key::before { content: "◌"; color: var(--map-ending); }
+.tower-range-key::before { content: "◎"; color: var(--map-front); }
+.tower-unknown-key::before { color: var(--muted); }
 .cast-key::before { content: "▲"; color: var(--map-cast); }
 .front-key::before { content: ""; vertical-align: middle; border-top: 2px dashed var(--map-front); }
 .front-key.map-replay-only::before { border-top-style: solid; }
@@ -254,8 +263,8 @@ footer.wrap { margin-block: .85rem; padding-top: .5rem; border-top: 1px solid va
 .disputed-key::before { content: "□"; font-weight: 700; color: var(--map-cast); }
 .dodge-key::before { content: "●"; }
 @media (max-width: 760px) {
-    .map-arena { grid-template-columns: minmax(0, 1fr); grid-template-areas: "plot" "legend" "party"; row-gap: .2rem; }
-    .map-plot { width: min(100%, 18rem); }
+    .map-arena { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; row-gap: .2rem; }
+    .map-arena > .map-readout { grid-row: 3; width: auto; margin: 0; }
 }
 @container (max-width: 39rem) {
     .map-job { display: none; }

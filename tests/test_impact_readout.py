@@ -2,8 +2,9 @@ import re
 import unittest
 from xml.etree import ElementTree
 
-from raid_analysis.reporting.map_health_report import consequence_row, delayed_consequences, impact_sources
+from raid_analysis.reporting.map_health_report import consequence_row, delayed_consequences
 from raid_analysis.reporting.spatial_report import mechanic_diagram
+from test_spatial_report import map_frames
 
 
 def sample(at, event, hp):
@@ -123,7 +124,7 @@ class ConsequenceTests(unittest.TestCase):
                   if 'id="map-1-0-time-2"' in label)
         self.assertIn('class="map-warning-mark"', cause)
         self.assertIn("Mark ended on Fern. Surge &lt;Test&gt; killed Fern, Ash.", cause)
-        panels = [ElementTree.fromstring(s) for s in re.findall(r'<div class="map-frame" [^>]+>.*?</details></div>', html)]
+        panels = map_frames(html)
         affected = [p for p in panels if p.findall(".//tr[@class='map-consequence']")]
         self.assertEqual([p.get("data-time-ms") for p in affected], ["2000", "2150"])
         fallback, = affected[1].findall(".//tr[@class='map-consequence']")
@@ -155,8 +156,7 @@ class ConsequenceTests(unittest.TestCase):
         finding["consequences"] = [chain(carriers[0], simultaneous)]
         result["player_names"].update({1: "Fern Lake", 4: "Fern Hill"})
         shared = mechanic_diagram(finding, result, 0)
-        selected, = (ElementTree.fromstring(s) for s in re.findall(r'<div class="map-frame" [^>]+>.*?</details></div>', shared)
-                     if 'data-time-ms="2000"' in s)
+        selected, = (panel for panel in map_frames(shared) if panel.get("data-time-ms") == "2000")
         by_hit = {r.get("data-hit-event"): "".join(r.itertext()).strip() for r in selected.findall(".//tr[@class='map-consequence']")}
         self.assertEqual(by_hit, {"31": "+0.580s Surge <Test> (Fern Lake’s debuff) 81.2% → 0%",
                                   "32": "+0.625s Surge <Test> (Fern Lake’s debuff) — → 0%",
@@ -189,8 +189,7 @@ class ConsequenceTests(unittest.TestCase):
 
         def cast_display():
             html = mechanic_diagram(finding, result, 0)
-            panels = [ElementTree.fromstring(s)
-                      for s in re.findall(r'<div class="map-frame" [^>]+>.*?</details></div>', html)]
+            panels = map_frames(html)
             self.assertEqual([p.get("data-time-ms") for p in panels], ["1000", "1500", "2000", "2375"])
             for other in (panels[0], panels[1], panels[3]):
                 self.assertEqual(other.findall(".//tr[@class='map-consequence']"), [])
@@ -231,11 +230,12 @@ class ConsequenceTests(unittest.TestCase):
             return "".join(ElementTree.fromstring(consequence_row(h, 17, 1500, "player-1", 3)).itertext()).strip()
 
         self.assertEqual(rendered(record), "+0.200s Surge <Test> 81.2% → 0% conflicting readings")
-        sources = impact_sources(record, {1: "Fern"})
-        self.assertIn((1600, 19, "Surge <Test> on Fern · Last reading before damage · 81.2% · 6,500/8,000 HP"), sources)
-        self.assertIn((1700, 23, "Surge <Test> on Fern · On damage · 0% · 0/8,000 HP"), sources)
-        self.assertIn((1850, 26, "Fern · death linked to hit 23"), sources)
-        self.assertIn((1700, 23, "Surge <Test> on Fern · simultaneous HP readings disagree across events 23, 24"), sources)
+        row = ElementTree.fromstring(consequence_row(record, 17, 1500, "player-1", 3))
+        self.assertEqual(row.get("data-hit-event"), "23")
+        self.assertEqual(row.get("data-origin-event"), "17")
+        hp_title = row.findall("td")[1].get("title", "")
+        self.assertIn("0:01.600 · 6,500/8,000 HP · event 19", hp_title)
+        self.assertIn("0:01.700 · 0/8,000 HP · event 23", hp_title)
         record.pop("after_conflict_events")
         self.assertIn("— → <0.1%", rendered({**record, "pre_hit": None, "after": sample(1700, 23, 1)}))
         self.assertEqual("+0.200s Surge <Test> —", rendered({**record, "pre_hit": None, "after": None}))
@@ -248,8 +248,5 @@ class ConsequenceTests(unittest.TestCase):
         self.assertEqual((change.text, (note.text or "").strip()), ("81.2% → 81.2%", "last known"))
         self.assertIn("before the hit at 0:01.500", change.get("title", ""))
         self.assertIn("HP on the damage packet unavailable", change.get("title", ""))
-        evidence = impact_sources(record, {1: "Fern"})
-        self.assertTrue(any(time == 1500 and event == 17 and "last known before damage" in text
-                            for time, event, text in evidence))
-        self.assertTrue(any(time == 1700 and event == 23 and "damage packet HP unavailable" in text
-                            for time, event, text in evidence))
+        self.assertEqual(row.get("data-hit-event"), "23")
+        self.assertIn("6,500/8,000 HP · event 17", change.get("title", ""))

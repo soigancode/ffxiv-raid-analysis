@@ -1,6 +1,7 @@
 import unittest
 
 from raid_analysis import engine
+from raid_analysis.mechanics.map_party import MapParty
 
 
 def cast(at, instance, target, ability, packet, y):
@@ -131,8 +132,29 @@ class TowerMapTests(unittest.TestCase):
         self.assertEqual(first["dead_players"], [1])
         self.assertEqual(first["dead_positions"][0]["event"], 1)
         self.assertEqual(first["players"], [])
-        self.assertEqual(first["position_conflicts"], [{"player": 2, "time_ms": 980, "events": [3, 4]}])
+        self.assertEqual(first["position_conflicts"], [{
+            "player": 2, "time_ms": 980, "events": [3, 4],
+            "following": {"player": 2, "time_ms": 1100, "event": 7, "position": [30, 45],
+                          "resource_side": "source", "event_type": "movement", "tick": False},
+            "readings": [
+                {"event": 3, "position": [18, 45], "event_type": "movement", "resource_side": "source"},
+                {"event": 4, "position": [22, 45], "event_type": "movement", "resource_side": "source"}]}])
         self.assertEqual(first["next_positions"], [])
+
+    def test_disputed_position_cannot_borrow_coordinates_across_a_life_boundary_or_the_frame_window(self):
+        readings = [{"event": 2, "position": [5, 5]}, {"event": 3, "position": [8, 8]}]
+        conflict = {"time_ms": 900, "events": [2, 3], "readings": readings}
+        after = {"time_ms": 1010, "event": 4, "position": [9, 9]}
+        subject = {"players": [1], "map_positions": {"1": [conflict, after]}}
+        frame = MapParty(subject, []).at(1000, 1008)
+        self.assertNotIn("following", frame["position_conflicts"][0])
+        for boundary in (1005, 1010):
+            with self.subTest(boundary=boundary):
+                party = MapParty({**subject, "recoveries": [{"time_ms": boundary, "player": 1}]}, [])
+                frame = party.at(1000, 2000)
+                self.assertEqual(frame["position_conflicts"], [{"player": 1, **conflict}])
+                self.assertEqual(frame["next_positions"], [])
+                self.assertFalse(party.at(boundary, 2000)["position_conflicts"])
 
     def test_repeated_outcomes_allow_a_clear_and_a_double_miss_with_simultaneous_followups(self):
         controls = [observation(n, [*wave(1000, 2, 1, 10), *fail()]) for n in (1, 2)]

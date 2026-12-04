@@ -170,10 +170,42 @@ class TowerReportTests(unittest.TestCase):
         self.assertNotIn('class="tower-empty-key"', html)
         self.assertIn('South · Target unknown (Player hits unknown)', html)
         self.assertIn('Position unknown for Example Ray.', html)
-        self.assertIn('Position samples disagree.', html)
         self.assertIn('North · Stone &lt;Ash&gt; (1 player hit)', html)
         self.assertNotIn('class="map-warning-mark"', html)
         self.assertNotIn('id="map-6-0-frame-0-player-1"', html)
+
+    def test_closest_observation_can_be_on_either_side_and_same_time_readings_keep_their_evidence(self):
+        readings = [{'event': 8, 'position': [40, 0]}, {'event': 7, 'position': [10, 0]}]
+        self.finding['map_frames'] = [self.wave]
+        self.wave['players'] = self.wave['players'][1:]
+        self.wave['next_positions'] = []
+        # A player with disputed positions 20 ms before a cast also has an
+        # original coordinate afterwards. Compare in time, not in map distance.
+        for later, selected, x in [(1010, '10', '186.80'), (1020, '7', '133.20'), (1030, '7', '133.20')]:
+            with self.subTest(later=later):
+                self.wave['position_conflicts'] = [{'player': 1, 'time_ms': 980, 'events': [7, 8],
+                    'readings': readings, 'following': sample(10, later, 1, [30, 0])}]
+                html = tower_diagram(self.finding, self.result, 0)
+                plot = ET.fromstring(re.findall(r'<svg .*?</svg>', html)[0])
+                dot, = plot.findall('g[@data-position="nearest"]')
+                self.assertEqual((dot.get('data-player'), dot.get('data-event')), ('1', selected))
+                # The plot is centred at x=20; 100 log units span 268 pixels.
+                replay, = dot.findall('g[@class="map-replay-only"]/circle')
+                self.assertEqual(replay.attrib['cx'], x)
+                self.assertEqual({s.get('data-event') for s in dot.findall('g[@class="map-log-only"]/circle')},
+                                 {'7', '8', '10'})
+                title = dot.findtext('title', '')
+                self.assertIn('10 ms after snapshot' if selected == '10' else '20 ms before snapshot', title)
+                self.assertIn(f'event {selected}', title)
+                self.assertNotIn('position samples disagree', html.lower())
+
+        # A unique earlier coordinate can also be the nearest when it is the
+        # following timestamp whose readings disagree.
+        self.wave['players'].append(sample(4, 997, 1, [22, 0]))
+        self.wave['position_conflicts'] = [{'player': 1, 'time_ms': 1030, 'events': [7, 8], 'readings': readings}]
+        html = tower_diagram(self.finding, self.result, 0)
+        self.assertIn('data-event="4" data-position="nearest" data-time-ms="997"', html)
+        self.assertIn('3 ms before snapshot', html)
 
     def test_simultaneous_casts_count_hits_on_the_same_recipient_separately(self):
         hits = [{'player': 1, 'event': 27, 'time_ms': 2300}]

@@ -1,15 +1,37 @@
 """Shared markers, scale and keyboard controls for encounter replays."""
 
+from collections.abc import Collection, Iterable
 from html import escape
 from math import floor, log10
 
-from ..service import Record
+from ..service import Record, player_label
 from .job_colours import job_colour
 from .report_icon import job_label
 from .time_format import elapsed_clock
 
 # FF Logs positions use hundredths of an in-game unit.
 LOG_UNITS_PER_YALM = 100
+
+
+def map_names(players: Iterable[int], labels: dict[int, str]) -> str:
+    return ", ".join(player_label(p, labels) for p in sorted(players))
+
+
+def dodge_label(players: Collection[int], labels: dict[int, str]) -> str:
+    noun = "dodge" if len(players) == 1 else "dodges"
+    return f"Possible {noun} · {map_names(players, labels)}"
+
+
+def position_line_legend(marks: str) -> str:
+    """Identify just the lines present in this frame's log overlay."""
+    keys = []
+    if '<line class="map-sample-chord"' in marks:
+        keys.append('<span class="map-log-only sample-line-key" title="Straight line joining two recorded positions">'
+                    'Between samples</span>')
+    if '<line class="map-clearance-line"' in marks:
+        keys.append('<span class="map-log-only dodge-line-key" title="From the position estimate to the possible dodge">'
+                    'Estimate to dodge</span>')
+    return ''.join(keys)
 
 
 def player_dot(x: float, y: float, ending: bool = False) -> str:

@@ -283,9 +283,11 @@ class Store:
                 if context is None:
                     unknown += 1
                     continue
-                # Formats 22–26 contain the same archive inputs as 27.
+                # Formats 22–29 contain the same archive inputs as 30.
                 # Original pages are optional when rebuilding encounter knowledge.
-                if row["observation_version"] in ("22", "23", "24", "25", "26", engine.OBSERVATION_VERSION):
+                if row["observation_version"] in (
+                    "22", "23", "24", "25", "26", "27", "28", "29", engine.OBSERVATION_VERSION
+                ):
                     observation = json.loads(row["payload"])
                 elif row["generation"] is None:
                     outdated += 1

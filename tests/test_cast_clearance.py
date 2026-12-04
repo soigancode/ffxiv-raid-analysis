@@ -1,10 +1,22 @@
 import unittest
 
-from raid_analysis.reporting.cast_clearance import cast_clearance, nearest_clearance
+from raid_analysis.reporting.cast_clearance import cast_clearance, cone_clearance, nearest_clearance
+from raid_analysis.reporting.contact_replay import ReplayFrame
 from raid_analysis.reporting.map_geometry import Circle, MapGeometry
 
 
 class NearestClearanceTests(unittest.TestCase):
+    def test_cone_projection_uses_all_edges_and_rejects_an_ambiguous_side(self):
+        # A 45-degree edge is the diagonal y = -x. The perpendicular
+        # from (4, -8) meets it at (6, -6).
+        self.assertEqual(cone_clearance((4, -8), (0, 0), [(0, 45)], (1,)).point, (6, -6))
+        # Another sector covers that projection. The closest shared gap
+        # starts due east, so the projection now lies on the x axis.
+        together = cone_clearance((4, -8), (0, 0), [(0, 45), (65, 25)], (1, 2))
+        self.assertEqual((together.point, together.events), ((4, 0), (1, 2)))
+        self.assertIsNone(cone_clearance((0, -8), (0, 0), [(0, 45)], (1,)).point)
+        self.assertIsNone(cone_clearance((0, 0), (0, 0), [(0, 45)], (1,)).point)
+
     def test_one_rim(self):
         rim = Circle(0, 0, 10)
         self.assertEqual(nearest_clearance((3, 4), [rim], []).point, (6, 8))
@@ -41,6 +53,13 @@ class NearestClearanceTests(unittest.TestCase):
         # 24.9985. Of the adjacent feasible hundredths, (2.24, 4.48) is nearest
         # the continuous projection (sqrt(5), 2*sqrt(5)).
         self.assertEqual(nearest_clearance((1, 2), [Circle(0, 0, 5)], []).point, (2.24, 4.48))
+
+    def test_ring_admits_both_safe_regions_subject_to_other_casts_and_a_unique_minimum(self):
+        ring = [(Circle(0, 0, 4), Circle(0, 0, 12))]
+        self.assertEqual(nearest_clearance((6, 0), [], [], missed_rings=ring).point, (4, 0))
+        self.assertEqual(nearest_clearance((10, 0), [], [], missed_rings=ring).point, (12, 0))
+        self.assertIsNone(nearest_clearance((8, 0), [], [], missed_rings=ring).point)
+        self.assertEqual(nearest_clearance((6, 0), [Circle(0, 0, 5)], [], missed_rings=ring).point, (12, 0))
 
 
 class FrameClearanceTests(unittest.TestCase):
@@ -86,3 +105,81 @@ class FrameClearanceTests(unittest.TestCase):
         self.cast.update(hit_players=1, hits=[{"player": 1, "amount": 10}])
         self.sample["position"] = [15, 20]
         self.assertIsNone(self.placement(True))
+
+
+class MovementSegmentTests(unittest.TestCase):
+    def setUp(self):
+        bounds = {"lower": 4, "upper": 10, "status": "limited", "miss_pulls": 3, "surrounding_misses": True,
+                  "holdout_decisive_misses": 6, "holdout_errors": 0}
+        self.footprint = {"display_basis": "exact", "status": "contradicted", "observed_reach": 9,
+                          "nearest_miss": 8, "stationary": bounds}
+        self.cast = {"event": 1, "position": [0, 0], "hit_players": 0, "hits": [], "footprint": self.footprint}
+        self.before = {"player": 1, "event": 8, "time_ms": 97, "position": [2, 6]}
+        self.after = {"player": 1, "event": 12, "time_ms": 109, "position": [14, 6]}
+        self.frame = {"casts": [self.cast], "time_ms": 100, "radius": 134, "removals": [],
+                      "players": [self.before], "next_positions": [self.after]}
+        self.finding = {"anchor": self.cast, "onset_ms": 90, "carriers": [], "map_frames": [self.frame]}
+
+    def placement(self, *, carrier=None):
+        geometry = MapGeometry(self.finding)
+        if carrier:
+            geometry.replay[100] = ReplayFrame(12, {})
+        estimate = geometry.replay_position(100, 1)
+        assert estimate is not None
+        return cast_clearance(geometry, self.frame, 1, geometry.point(estimate), replay=True, carrier=carrier)
+
+    def test_confirmed_miss_constrains_the_interpolated_dot_along_the_recorded_direction(self):
+        # A quarter of the way along the segment is (5,6). A radius-10
+        # circle meets y=6 at x=8. The next sample is in that safe direction.
+        result = self.placement()
+        assert result is not None
+        self.assertEqual((result.point, result.sample_events, result.events), ((168, 166), (8, 12), (1,)))
+        self.assertEqual(self.footprint["status"], "contradicted")
+        # Reverse the sample order. The earlier sample now supports the same point.
+        self.before.update(position=[14, 6], time_ms=91)
+        self.after.update(position=[2, 6], time_ms=103)
+        self.assertEqual(self.placement(), result)
+
+    def test_whole_wave_and_active_front_constrain_the_same_point(self):
+        second = {**self.cast, "event": 2, "position": [2, 0]}
+        self.frame["casts"].append(second)
+        result = self.placement()
+        assert result is not None
+        self.assertEqual((result.point, result.events), ((170, 166), (1, 2)))
+        active = {"player": 1, "removal_ms": 110, "removal_event": 41}
+        constrained = self.placement(carrier=active)
+        assert constrained is not None
+        # The ring at x=0 has radius 12. At y=6 its edge lies at sqrt(108).
+        self.assertAlmostEqual((constrained.point or (0, 0))[0], 170.4, delta=.03)
+        self.frame["removals"] = [41]
+        self.assertIsNone(getattr(self.placement(carrier=active), "point", None))
+        self.frame["removals"] = []
+        for changes in ({"hit_players": None}, {"hit_players": 1, "hits": [{"player": 1, "event": 53, "amount": 4}]},
+                        {"footprint": {}}, {"position": [13, 6]}):
+            with self.subTest(changes=changes):
+                self.frame["casts"][-1] = {**second, **changes}
+                self.assertIsNone(getattr(self.placement(), "point", None))
+
+    def test_ambiguous_directions_unsupported_radius_and_missing_samples_abstain(self):
+        self.before.update(position=[-14, 0], time_ms=91)
+        self.after.update(position=[14, 0], time_ms=109)
+        result = self.placement()
+        assert result is not None
+        self.assertIsNone(result.point)
+        self.assertIn("directions", result.reason or "")
+        self.before.update(position=[2, 6], time_ms=97)
+        self.footprint["stationary"]["holdout_errors"] = 1
+        self.assertIsNone(getattr(self.placement(), "point", None))
+        self.footprint["stationary"]["holdout_errors"] = 0
+        self.frame["next_positions"] = []
+        geo = MapGeometry(self.finding)
+        self.assertIsNone(getattr(cast_clearance(geo, self.frame, 1, (162, 166), replay=True), "point", None))
+
+    def test_direct_miss_bound_can_support_a_segment_but_never_supersedes_a_packet_position(self):
+        self.footprint.update(status="bounded", nearest_miss=10)
+        del self.footprint["stationary"]
+        result = self.placement()
+        assert result is not None
+        self.assertEqual(result.point, (168, 166))
+        self.frame["damage_receipts"] = [{"player": 1, "time_ms": 100, "event": 21, "position": [3, 5]}]
+        self.assertIsNone(getattr(self.placement(), "point", None))

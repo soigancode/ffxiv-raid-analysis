@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from ..mechanics.cast_context import primary_casts
+from ..mechanics.map_party import conflict_samples
 from ..mechanics.radial_map import Record
 from .contact_replay import Point, contact_replay, interpolate_position
 
@@ -81,7 +82,7 @@ def _interpolated(frame: Record) -> dict[int, Point]:
             if (after := following.get(s["player"])) and s["time_ms"] < at < after["time_ms"]}
 
 
-def _packet_positions(frame: Record, anchor: int) -> tuple[dict[int, dict[Point, set[int]]], bool]:
+def _packet_positions(frame: Record, anchor: int) -> dict[int, dict[Point, set[int]]]:
     records = [(r["player"], r) for r in frame.get("damage_receipts", [])]
     for cast in primary_casts(frame["casts"], anchor):
         for hit in cast.get("hits", []):
@@ -89,12 +90,10 @@ def _packet_positions(frame: Record, anchor: int) -> tuple[dict[int, dict[Point,
             if calculation := hit.get("calculated"):
                 records.append((hit["player"], calculation))
     result: dict[int, dict[Point, set[int]]] = {}
-    conflicting = False
     for player, record in records:
         if record.get("time_ms") == frame["time_ms"] and (point := record.get("position")) is not None:
             result.setdefault(player, {}).setdefault((point[0], point[1]), set()).add(record["event"])
-            conflicting |= bool(record.get("conflicting_position_events"))
-    return result, conflicting
+    return result
 
 
 class MapGeometry:
@@ -104,17 +103,12 @@ class MapGeometry:
         # which callout the reader opens or how tightly the viewport is fitted.
         frames = list(mechanic_steps(finding).values())
         self.replay = contact_replay(finding)
+        self.choices = {f["time_ms"]: conflict_samples(f) for f in finding["map_frames"]}
         self.interpolated = {f["time_ms"]: _interpolated(f) for f in finding["map_frames"]}
-        self.packet_positions: dict[int, dict[int, dict[Point, set[int]]]] = {}
-        self.packet_conflicts: set[int] = set()
+        self.packet_positions = {f["time_ms"]: _packet_positions(f, finding["anchor"]["event"])
+                                 for f in finding["map_frames"]}
         self.x, self.y = finding["anchor"]["position"]
         extent = max((frame["radius"] or 0 for frame in frames), default=0)
-        for frame in finding["map_frames"]:
-            at = frame["time_ms"]
-            positions, conflicting = _packet_positions(frame, finding["anchor"]["event"])
-            self.packet_positions[at] = positions
-            if conflicting:
-                self.packet_conflicts.add(at)
         for frame in frames:
             at = frame["time_ms"]
             extent = max(extent, self.replay[at].radius or 0)
@@ -136,9 +130,23 @@ class MapGeometry:
         x, y = position
         return round(160 + self.scale * (x - self.x), 2), round(160 + self.scale * (y - self.y), 2)
 
+    def player_samples(self, frame: Record) -> dict[int, Record]:
+        samples = {s["player"]: s for s in frame["players"]}
+        samples.update({p: choices[0] for p, choices in self.choices[frame["time_ms"]].items() if choices})
+        for player in frame.get("dead_players", []):
+            samples.pop(player, None)
+        for sample in (*frame.get("dead_positions", []), *frame.get("zero_hp", [])):
+            samples.pop(sample["player"], None)
+        return samples
+
     def replay_position(self, at: int, player: int) -> Point | None:
         contact = self.replay[at].contacts.get(player)
-        return contact.position if contact is not None else self.interpolated[at].get(player)
+        if contact is not None:
+            return contact.position
+        if choices := self.choices[at].get(player):
+            x, y = choices[0]["position"]
+            return x, y
+        return self.interpolated[at].get(player)
 
     def circles(self, cast: Record) -> tuple[Circle, Circle | None]:
         x, y = self.point(cast["position"])
@@ -159,7 +167,9 @@ class MapGeometry:
                     rim = outer or inner
                     shapes.append(Circle(rim.x, rim.y, rim.radius + 1))
                 shapes.append(Circle(*self.point(cast["position"]), 6))
-            for sample in frame["players"]:
+            for readings in self.choices[at].values():
+                shapes.extend(Circle(*self.point(s["position"]), 5) for s in readings)
+            for sample in self.player_samples(frame).values():
                 shapes.append(Circle(*self.point(sample["position"]), 9))
                 if point := self.replay_position(at, sample["player"]):
                     shapes.append(Circle(*self.point(point), 9))
@@ -179,7 +189,7 @@ class MapGeometry:
 
     def outcome_regions(self, frame: Record, dead: set[int]) -> list[OutcomeRegion]:
         """Where the packet outcomes rule out a centre, conditional on disk bounds and eligibility."""
-        known = {s["player"] for s in frame["players"]}
+        known = set(self.player_samples(frame))
         known.update(h["player"] for h in frame.get("health", []) if h["hp"] > 0)
         damaged = {c["event"]: frozenset(h["player"] for h in c.get("hits", [])
                                          if type(amount := h.get("amount")) is int and amount > 0)
@@ -205,10 +215,11 @@ class MapGeometry:
     def _checks(self, frame: Record) -> list[CastCheck]:
         checks = []
         at = frame["time_ms"]
-        exact = {s["player"] for s in frame["players"] if s["time_ms"] == at}
-        logged = {s["player"]: self.point(s["position"]) for s in frame["players"]}
+        samples = self.player_samples(frame)
+        exact = {p for p, s in samples.items() if s["time_ms"] == at}
+        logged = {p: self.point(s["position"]) for p, s in samples.items()}
         replay = {s["player"]: self.point(self.replay_position(at, s["player"]) or s["position"])
-                  for s in frame["players"]}
+                  for s in samples.values()}
         for cast in frame["casts"]:
             footprint = cast.get("footprint")
             if not footprint:
@@ -230,15 +241,14 @@ class MapGeometry:
             sources = set()
             if exact & (replay_players | logged_players):
                 sources.add("cast_time")
-            if logged_players - exact:
-                sources.add("held")
+            sources.update("nearest" if self.choices[at].get(p) else "held" for p in logged_players - exact)
             for player in replay_players - exact:
                 if player in self.replay[at].contacts:
                     sources.add("contact_estimate")
                 elif player in self.interpolated[at]:
                     sources.add("interpolated")
                 else:
-                    sources.add("held")
+                    sources.add("nearest" if self.choices[at].get(player) else "held")
             checks.append(CastCheck(cast, replay_check, logged_check, frozenset(sources), hits, complete))
         return checks
 

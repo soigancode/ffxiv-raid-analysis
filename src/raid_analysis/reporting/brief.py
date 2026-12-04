@@ -119,6 +119,21 @@ def _overlap_brief(findings: list[Record], roster: dict[int, str]) -> tuple[str,
 def _closing_brief(result: Record, sequence: Record, headline: str) -> tuple[str, list[BriefEvent]]:
     attack = sequence.get("closing_attack")
     if not attack:
+        losses = sequence.get("opening_avoidable_losses")
+        if losses:
+            labels = short_player_labels(result.get("player_names", {}))
+            names = _names([loss["player"] for loss in losses], labels) if len(losses) <= 2 else f"{len(losses)} players"
+            abilities = {loss["name"] for loss in losses}
+            cause = next(iter(abilities)) if len(abilities) == 1 else "AoEs"
+            callout = f"{names} died to avoidable {cause}"
+            events = [BriefEvent(loss["time_ms"], f"{player_label(loss['player'], labels)} died to "
+                                 f"{loss['name']} · avoidable hit.", cast_event=loss["event"]) for loss in losses]
+            last_death = max(loss["death_ms"] for loss in losses)
+            remaining = [row for row in sequence.get("events", []) if row["first_ms"] > last_death]
+            if any(row["text"] == sequence["summary"] for row in remaining):
+                callout += " · " + sequence["summary"].rstrip(".")
+            events.extend(BriefEvent(row["first_ms"], row["text"]) for row in remaining)
+            return callout, events[:3]
         rows = [BriefEvent(row["first_ms"], sequence["summary"] if sequence["kind"] == "party_loss" else row["text"])
                 for row in sequence.get("events", [])[:3]]
         return headline, rows
@@ -173,29 +188,30 @@ def pull_brief(result: Record) -> tuple[str, list[BriefEvent]]:
     headline = result["summary"].removeprefix(outcome.capitalize() + ".").strip()
     events: list[BriefEvent] = []
     sequence = result.get("wipe_sequence") or {}
-    if outcome != "wipe":
+    if outcome == "wipe":
+        if sequence.get("kind") == "wipe_call" or result.get("wipe_called"):
+            headline = "Wipe called"
+            for row in result.get("timeline", []):
+                if row.get("kind") == "wipe_call":
+                    events.append(BriefEvent(row["time_ms"], "Wipe called."))
+                    break
+        elif result.get("root_cause"):
+            headline = result["root_cause"]
+        elif sequence:
+            headline = f"Wipe trigger unknown · {headline.rstrip('.')}"
+            if sequence.get("kind") in {"linked_losses", "party_loss"} and sequence.get("closing_deaths"):
+                findings = _main_overlaps(result, sequence["closing_deaths"])
+                if findings:
+                    headline, events = _overlap_brief(findings, result.get("player_names", {}))
+                else:
+                    headline, events = _closing_brief(result, sequence, headline)
+    elif outcome != "clear":
         for circle in result.get("radial_findings", [])[:2]:
             anchor = circle["anchor"]
             description = f"{anchor['name']} · Possible expanding circle."
             if circle["validation"]["player_timer_competitive"]:
                 description += " Player timing also fits."
             events.append(BriefEvent(anchor["time_ms"], description, cast_event=anchor.get("event")))
-    elif sequence.get("kind") == "wipe_call" or result.get("wipe_called"):
-        headline = "Wipe called"
-        for row in result.get("timeline", []):
-            if row.get("kind") == "wipe_call":
-                events.append(BriefEvent(row["time_ms"], "Wipe called."))
-                break
-    elif result.get("root_cause"):
-        headline = result["root_cause"]
-    elif sequence:
-        headline = f"Wipe trigger unknown · {headline.rstrip('.')}"
-        if sequence.get("kind") in {"linked_losses", "party_loss"} and sequence.get("closing_deaths"):
-            findings = _main_overlaps(result, sequence["closing_deaths"])
-            if findings:
-                headline, events = _overlap_brief(findings, result.get("player_names", {}))
-            else:
-                headline, events = _closing_brief(result, sequence, headline)
     if result.get("responsibility"):
         headline = f"{headline} · {result['responsibility']}"
     return headline, events

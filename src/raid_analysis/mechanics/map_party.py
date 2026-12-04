@@ -5,6 +5,7 @@ from collections import defaultdict
 from operator import itemgetter
 from typing import Any
 
+from .cast_predecessor import target_kind
 from .map_health import display_health
 
 Record = dict[str, Any]
@@ -47,6 +48,26 @@ def _player_sample(player: int, sample: Record) -> Record:
     return {"player": player, **{key: sample[key] for key in fields if key in sample}}
 
 
+def conflict_samples(frame: Record) -> dict[int, list[Record]]:
+    """Order original readings at both ends of a disputed bracket by distance in time."""
+    groups: dict[int, list[Record]] = {}
+    for conflict in frame.get('position_conflicts', []):
+        readings = groups.setdefault(conflict['player'], [])
+        readings.extend({**r, 'player': conflict['player'], 'time_ms': conflict['time_ms']}
+                        for r in conflict.get('readings', []))
+        if following := conflict.get('following'):
+            readings.append(following)
+    for sample in frame.get('players', []):
+        if sample['player'] in groups:
+            groups[sample['player']].append(sample)
+    for readings in groups.values():
+        # Equidistant timestamps favour the earlier one. At the same instant,
+        # use log order. Resource side distinguishes two readings on one event.
+        readings.sort(key=lambda s: (abs(s['time_ms'] - frame['time_ms']), s['time_ms'],
+                                     s['event'], s.get('resource_side', ''), tuple(s['position'])))
+    return groups
+
+
 def map_hit(cast: Record, player: int, number: int, conflicts: dict[tuple[int, int], list[int]]) -> Record:
     key = str(number)
     hit = {"player": player, "event": number, "time_ms": cast.get("hit_times_ms", {}).get(key),
@@ -61,6 +82,15 @@ def map_hit(cast: Record, player: int, number: int, conflicts: dict[tuple[int, i
         if references and reading.get("position") is not None:
             reading["conflicting_position_events"] = references
     return hit
+
+
+def map_cast(pull: Record, cast: Record, conflicts: dict[tuple[int, int], list[int]]) -> Record:
+    ability = cast["ability"]
+    return {**{k: cast.get(k) for k in ("time_ms", "event", "source", "instance", "ability", "position",
+                                         "target", "hit_players")},
+            "name": pull.get("abilities", {}).get(str(ability), {}).get("name") or cast.get("name") or f"Ability {ability}",
+            "target_kind": target_kind(pull, cast),
+            "hits": [map_hit(cast, p, n, conflicts) for p, n in cast.get("hits", [])]}
 
 
 def mark_deaths(pull: Record, casts: dict[int, list[Record]],
@@ -144,19 +174,32 @@ class MapParty:
                     dead_positions.append({**_player_sample(player, sample), **marker})
                 continue
             before = bisect_right(track, at, key=itemgetter("time_ms"))
-            if before and "events" in (conflict := track[before - 1]):
-                position_conflicts.append({"player": player, **conflict})
-            if before and "position" in (sample := track[before - 1]) and not sample.get("terminal"):
+            if not before:
+                continue
+            sample = track[before - 1]
+            if sample.get("terminal") or not ("position" in sample or "events" in sample):
+                continue
+            conflict = None
+            if "position" in sample:
                 players.append(_player_sample(player, sample))
-                if sample["time_ms"] < at and before < len(track):
-                    # Use the immediately adjacent packet. A conflict or life
-                    # boundary invalidates a bracket, including ties at its end.
-                    end = bisect_right(track, track[before]["time_ms"], lo=before, key=itemgetter("time_ms"))
-                    after = track[end - 1]
-                    if "events" in after and after["time_ms"] <= stop:
-                        position_conflicts.append({"player": player, **after})
-                    if "position" in after and after["time_ms"] <= stop:
-                        next_positions.append(_player_sample(player, after))
+            else:
+                conflict = {"player": player, **sample}
+                position_conflicts.append(conflict)
+            if sample["time_ms"] == at or before == len(track) or track[before]["time_ms"] > stop:
+                continue
+            # Only the adjacent timestamp can complete the bracket. A life
+            # boundary at the same time as a coordinate still wins the tie.
+            end = bisect_right(track, track[before]["time_ms"], lo=before, key=itemgetter("time_ms"))
+            after = track[end - 1]
+            if "events" in after:
+                position_conflicts.append({"player": player, **after})
+            elif "position" in after:
+                if conflict is not None:
+                    # Preserve the opposite endpoint for the display choice. A
+                    # disputed position cannot start an interpolation bracket.
+                    conflict["following"] = _player_sample(player, after)
+                else:
+                    next_positions.append(_player_sample(player, after))
         return {"players": players, "next_positions": next_positions, "position_conflicts": position_conflicts,
                 "health": health, "health_last_known": health_last_known, "dead_players": dead_players,
                 "dead_positions": dead_positions, "zero_hp": zero_hp}

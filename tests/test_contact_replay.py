@@ -22,6 +22,26 @@ def finding(frames):
 
 
 class ContactReplayTests(unittest.TestCase):
+    def test_nearest_unambiguous_bearing_can_place_a_cleanse_without_changing_the_radius(self):
+        resolving = frame(1500, ending=[1])
+        conflict = {"player": 1, "time_ms": 1300, "readings": [
+            {"event": 20, "position": [15, 20]}, {"event": 21, "position": [10, 25]}],
+            "following": sample(1, 1530, 40, 60)}
+        resolving["position_conflicts"] = [conflict]
+        # The independent speed of 20 gives radius 10 at 1500. From (10,20)
+        # the later reading is in direction (3,4), irrespective of its distance.
+        g = finding([frame(1000), resolving])
+        compared = deepcopy(g)
+        replay = contact_replay(g)[1500]
+        self.assertEqual((replay.radius, replay.contacts[1].position, replay.contacts[1].method),
+                         (10, (16, 28), "nearest_bearing"))
+        self.assertEqual(g, compared)
+        del conflict["following"]
+        replay = contact_replay(g)[1500]
+        self.assertEqual(replay.radius, 10)
+        self.assertFalse(replay.contacts)
+        self.assertTrue(replay.issue)
+
     def test_a_damage_receipt_is_an_observation_and_cannot_anchor_expansion(self):
         middle = frame(1200, before=[sample(1, 1200, 30, 20)])
         middle["damage_receipts"] = [{"player": 1, "time_ms": 1200, "event": 101, "position": [30, 20]}]
@@ -111,6 +131,25 @@ class ContactReplayTests(unittest.TestCase):
                 replay = contact_replay(g)
                 self.assertTrue(all(r.radius is None and not r.contacts for r in replay.values()))
                 self.assertIn("event 101", replay[1400].issue or "")
+
+    def test_interpolated_contact_yields_to_an_active_sample_between_frames(self):
+        # A moving carrier's brackets suggest radius 12 at 1200. That would
+        # put the front at radius 9 at 1150, past another active carrier at 7.
+        g = finding([frame(1000), frame(1151),
+                     frame(1200, before=[sample(1, 1100, 20, 20)], after=[sample(1, 1300, 24, 20)], ending=[1]),
+                     frame(1400, before=[sample(2, 1400, 26, 20)], ending=[2])])
+        g["map_active_positions"] = [sample(2, 1150, 17, 20)]
+        original = deepcopy(g)
+        replay = contact_replay(g)
+        self.assertAlmostEqual(replay[1151].radius or 0, 6.04)
+        self.assertEqual(replay[1200].radius, 8)
+        self.assertEqual(replay[1200].contacts[1].position, (18, 20))
+        self.assertTrue(replay[1200].contacts[1].estimated)
+        self.assertEqual(replay[1400].contacts[2].position, (26, 20))
+        self.assertFalse(replay[1400].contacts[2].estimated)
+        self.assertEqual(g, original)
+        g["map_active_positions"][0]["position"] = [15, 20]
+        self.assertIn("event 102", contact_replay(g)[1200].issue or "")
 
     def test_held_centres_warn_only_in_the_selected_frame_while_still_armed(self):
         old = [sample(1, 1100, 14, 20), sample(2, 1100, 10, 24)]

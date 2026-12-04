@@ -6,9 +6,9 @@ from operator import itemgetter
 from typing import Any
 
 from .cast_context import CONTEXT_MS
-from .cast_predecessor import comparison_casts, positioned_waves, relative_direction, target_kind
+from .cast_predecessor import comparison_casts, positioned_waves, relative_direction
 from .map_health import hit_health_outcomes
-from .map_party import MapParty, map_hit, mark_deaths
+from .map_party import MapParty, map_cast, mark_deaths
 from .overlap import compatible_peers
 from .tower_radius import tower_radius_estimate
 
@@ -75,15 +75,6 @@ def _recognised_families(pull: Record, local: list[Record], peers: list[Record])
     return recognised
 
 
-def _map_cast(pull: Record, cast: Record, conflicts: dict[tuple[int, int], list[int]]) -> Record:
-    ability = cast["ability"]
-    return {**{k: cast.get(k) for k in ("time_ms", "event", "source", "instance", "ability", "position",
-                                         "target", "hit_players")},
-            "name": pull.get("abilities", {}).get(str(ability), {}).get("name") or f"Ability {ability}",
-            "target_kind": target_kind(pull, cast),
-            "hits": [map_hit(cast, p, n, conflicts) for p, n in cast.get("hits", [])]}
-
-
 def tower_maps(pull: Record, peers: Iterable[Record], closing: Record | None) -> list[Record]:
     """Each frame uses this pull's observations, including on a clear with a matching cast family."""
     if not pull.get("classified_roster") or not pull.get("party_size") or len(pull.get("players") or ()) != pull["party_size"]:
@@ -115,7 +106,7 @@ def tower_maps(pull: Record, peers: Iterable[Record], closing: Record | None) ->
         frames = []
         anchor = None
         for pair in pairs:
-            towers = [{**_map_cast(pull, c, conflicts), "direction": relative_direction(c, pair)} for c in pair]
+            towers = [{**map_cast(pull, c, conflicts), "direction": relative_direction(c, pair)} for c in pair]
             at = towers[0]["time_ms"]
             frames.append({"kind": "towers", "time_ms": at, "towers": towers, "casts": towers})
             followups: dict[int, list[Record]] = defaultdict(list)
@@ -123,7 +114,7 @@ def tower_maps(pull: Record, peers: Iterable[Record], closing: Record | None) ->
                 if tower["event"] == predecessor.get("event"):
                     anchor = tower
                 if tower["event"] in links:
-                    follow = _map_cast(pull, casts[links[tower["event"]]], conflicts)
+                    follow = map_cast(pull, casts[links[tower["event"]]], conflicts)
                     followups[follow["time_ms"]].append(follow)
             frames.extend({"kind": "followup", "time_ms": time, "towers": towers, "casts": group}
                           for time, group in followups.items())

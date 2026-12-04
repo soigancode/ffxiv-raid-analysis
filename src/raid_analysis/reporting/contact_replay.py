@@ -7,6 +7,7 @@ from math import dist
 from typing import Literal
 
 from ..mechanics.cast_positions import interpolate_position as interpolate_position
+from ..mechanics.map_party import conflict_samples
 from ..mechanics.radial_map import Record
 
 Point = tuple[float, float]
@@ -15,7 +16,7 @@ Point = tuple[float, float]
 @dataclass(frozen=True)
 class ContactPoint:
     position: Point
-    method: Literal["observed", "interpolated", "last_bearing"]
+    method: Literal["observed", "interpolated", "last_bearing", "nearest_bearing"]
 
     @property
     def estimated(self) -> bool:
@@ -34,11 +35,13 @@ def _ordered_with(at: int, radius: float, knots: dict[int, float]) -> bool:
         radius <= r for t, r in knots.items() if t > at)
 
 
-def _add_consistent(knots: dict[int, float], proposals: dict[int, list[float]]) -> None:
+def _add_consistent(knots: dict[int, float], proposals: dict[int, list[float]]) -> set[int]:
     """Retain bracket estimates only when compatible with stronger and equally ranked estimates."""
     possible = {at: radii[0] for at, radii in proposals.items() if at not in knots
                 and min(radii) == max(radii) and _ordered_with(at, radii[0], knots)}
-    knots.update({at: radius for at, radius in possible.items() if _ordered_with(at, radius, possible)})
+    accepted = {at: radius for at, radius in possible.items() if _ordered_with(at, radius, possible)}
+    knots.update(accepted)
+    return set(accepted)
 
 
 def _preferred(before: Record, after: Record | None, at: int) -> ContactPoint:
@@ -75,6 +78,30 @@ def _radius_at(at: int, times: list[int], knots: dict[int, float], speed: float 
     return None if speed is None else radius + (at - start) * speed / 1000
 
 
+def _check_active_positions(knots: dict[int, float], moving: set[int], stationary: set[int],
+                            bounds: list[tuple[int, float, int]], speed: float | None) -> str | None:
+    """Drop estimated endpoints of an incompatible segment, keeping original contact measurements fixed."""
+    while True:
+        times = sorted(knots)
+        discard: set[int] = set()
+        for at, distance, event in bounds:
+            radius = _radius_at(at, times, knots, speed)
+            if radius is None or distance > radius:
+                continue
+            right = bisect_right(times, at)
+            ends = {times[right - 1]}
+            if at not in knots and right < len(times):
+                ends.add(times[right])
+            estimates = ends & moving or ends & stationary
+            if not estimates:
+                return f"A centre sampled before debuff removal was on or inside the reconstructed edge (event {event})."
+            discard.update(estimates)
+        if not discard:
+            return None
+        for at in discard:
+            del knots[at]
+
+
 def contact_replay(finding: Record) -> dict[int, ReplayFrame]:
     """Presentation only. Keep original player samples and the independent fit in the finding."""
     frames = finding["map_frames"]
@@ -99,9 +126,10 @@ def contact_replay(finding: Record) -> dict[int, ReplayFrame]:
         points: dict[int, ContactPoint] = {}
         preferred[at] = points
         following = {s["player"]: s for s in frame.get("next_positions", [])}
+        alternatives = conflict_samples(frame)
         for sample in frame["players"]:
             player = sample["player"]
-            if player not in resolving[at] or at < onset:
+            if player not in resolving[at] or at < onset or alternatives.get(player):
                 continue
             after = following.get(player)
             point = _preferred(sample, after, at)
@@ -114,6 +142,17 @@ def contact_replay(finding: Record) -> dict[int, ReplayFrame]:
             elif after is not None:
                 estimates = stationary if after["position"] == sample["position"] else moving
                 estimates[at].append(radius)
+        # A nearby unambiguous reading can supply a direction at removal. A
+        # disputed bracket never sets the radius or contributes an exact contact.
+        for player in resolving[at] & alternatives.keys():
+            readings = alternatives[player]
+            if not readings or at < onset:
+                continue
+            nearest = readings[0]
+            positions = {tuple(s["position"]) for s in readings if s["time_ms"] == nearest["time_ms"]}
+            if nearest["time_ms"] != at and len(positions) == 1:
+                x, y = nearest["position"]
+                points[player] = ContactPoint((x, y), "nearest_bearing")
 
     if not all(_ordered_with(at, radius, knots) for at, radius in knots.items()):
         conflict = "The recorded centres would require the circle to shrink."
@@ -123,9 +162,8 @@ def contact_replay(finding: Record) -> dict[int, ReplayFrame]:
     # A stationary pair of samples gives a stronger estimate than a movement
     # interpolation. If equally strong estimates disagree, the surrounding
     # anchors set the shared radius and each player retains their own bearing.
-    _add_consistent(knots, stationary)
-    _add_consistent(knots, moving)
-    times = sorted(knots)
+    stationary_times = _add_consistent(knots, stationary)
+    moving_times = _add_consistent(knots, moving)
     last = max((at for at, players in resolving.items() if players), default=onset - 1)
     speed = finding.get("speed_per_second")
     if speed is None:
@@ -137,15 +175,14 @@ def contact_replay(finding: Record) -> dict[int, ReplayFrame]:
     # selectable frame falls there. Test it against the front at that time.
     removed_at = {player: at for at, players in resolving.items() for player in players}
     armed = finding.get("time_ms", onset)
-    for frame in frames:
-        for sample in frame["players"]:
-            when = sample["time_ms"]
-            if armed <= when < removed_at.get(sample["player"], when):
-                then = _radius_at(when, times, knots, speed)
-                if then is not None and dist(centre, sample["position"]) <= then:
-                    issue = (f"A centre sampled before debuff removal was on or inside the reconstructed edge "
-                             f"(event {sample['event']}).")
-                    return {f["time_ms"]: ReplayFrame(None, {}, issue) for f in frames}
+    samples = [s for frame in frames for s in (*frame["players"], *frame.get("next_positions", []))]
+    bounds = {(s["time_ms"], dist(centre, s["position"]), s["event"])
+              for s in [*samples, *finding.get("map_active_positions", [])]
+              if armed <= s["time_ms"] < removed_at.get(s["player"], s["time_ms"])}
+    conflict = _check_active_positions(knots, moving_times, stationary_times, sorted(bounds), speed)
+    if conflict:
+        return {f["time_ms"]: ReplayFrame(None, {}, conflict) for f in frames}
+    times = sorted(knots)
 
     replay = {}
     for frame in frames:

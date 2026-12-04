@@ -348,11 +348,20 @@ def _finding(occurrence: _Occurrence, candidate: _Candidate, alternatives: list[
     speed, onset = 1000 / model.slope, round(anchor["time_ms"] + model.intercept)
     last_supported = anchor["time_ms"] + max(p.delay for p in occurrence.points)
     frames = map_frames(occurrence.pull, episode, anchor, onset, speed, last_supported)
+    active_positions = []
+    for carrier in episode["carriers"]:
+        if carrier["excluded"] or carrier["removal_ms"] is None:
+            continue
+        track = occurrence.pull.get("map_positions", {}).get(str(carrier["player"]), carrier.get("positions", []))
+        active_positions.extend({"player": carrier["player"], **{k: s[k] for k in ("time_ms", "position", "event")}}
+                                for s in track if s.get("position") is not None
+                                and max(onset, episode["time_ms"]) <= s["time_ms"] < carrier["removal_ms"])
     effect_types = followup_effect_ids(episode)
     recipients = set(occurrence.pull.get("players") or ()) | {c["player"] for c in carriers}
     intervals = [r for r in occurrence.pull.get("map_effect_intervals", []) if frames and r["ability"] in effect_types
                  and r["player"] in recipients and r["time_ms"] <= frames[-1]["time_ms"] and r["end_ms"] > frames[0]["time_ms"]]
     evidence = [_ref(occurrence.pull, a["event"]) for a in [anchor, *alternatives]]
+    evidence.extend(_ref(occurrence.pull, s["event"]) for s in active_positions)
     evidence.extend(_ref(occurrence.pull, n) for interval in intervals
                     for n in (interval["event"], interval["end_event"]) if n is not None)
     evidence.extend(_ref(occurrence.pull, item["event"]) for frame in frames
@@ -387,7 +396,7 @@ def _finding(occurrence: _Occurrence, candidate: _Candidate, alternatives: list[
     scores = candidate.scores
     return {"kind": "expanding_circle", "status": episode["status"], "status_name": episode["status_name"],
             "time_ms": episode["time_ms"], "anchor": anchor, "alternative_anchors": alternatives,
-            "speed_per_second": speed, "onset_ms": onset, "map_frames": frames,
+            "speed_per_second": speed, "onset_ms": onset, "map_frames": frames, "map_active_positions": active_positions,
             **({"effect_intervals": intervals} if "map_effect_intervals" in occurrence.pull else {}),
             "validation": {"peer_pulls": candidate.pulls, "samples": sum(len(o.points) for o in candidate.training),
                            "radial_fit": model.fit_method,

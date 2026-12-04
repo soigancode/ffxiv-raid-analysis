@@ -74,6 +74,55 @@ class AvoidableCastTests(unittest.TestCase):
         self.frame["casts"][0].pop("footprint")
         self.assertFalse(self.apply())
 
+    def test_repeated_wave_at_a_different_pull_time_requires_the_same_anchored_sequence(self):
+        def add_sequence(record, at):
+            anchor = {**cast(71, 8, at - 3000), "ability": 77}
+            carriers = [{"player": p, "removal_ms": at + 2400, "application_event": 80 + p, "excluded": None}
+                        for p in (2, 4)]
+            record["radial_episodes"] = [{"time_ms": at - 4200, "status": 61, "anchors": [anchor], "carriers": carriers}]
+            record["resolved_casts"].extend([anchor, *(cast(90 + i, i, at + 1800) for i in range(3))])
+            return anchor
+
+        self.finding["anchor"] = add_sequence(self.subject, 20000)
+        # A separate clear sees the same sequence 80 seconds later.
+        for c in self.peer["resolved_casts"]:
+            c["time_ms"] += 80000
+        for track in self.peer["map_health"].values():
+            for sample in track:
+                sample["time_ms"] += 80000
+        add_sequence(self.peer, 100100)
+        evidence = self.apply()
+        for pull_id in (1, 2):
+            for event in (71, 82, 84, 90, 91, 92):
+                self.assertIn(f"Trial/fight {pull_id}/event {event}", evidence)
+        rotated = deepcopy(self.peer)
+        for c in rotated["resolved_casts"]:
+            x, y = c["position"]
+            c["position"] = [18 - y, 30 + x]
+        self.assertEqual(self.apply(rotated), evidence)
+        for case in ("spacing", "layout", "partial", "different opener", "ambiguous opener", "different cohort", "short life", "hit"):
+            with self.subTest(case=case):
+                peer = deepcopy(self.peer)
+                episode = peer["radial_episodes"][0]
+                if case == "spacing":
+                    for c in peer["resolved_casts"][-3:]:
+                        c["time_ms"] += 1000
+                elif case == "layout":
+                    peer["resolved_casts"][1]["position"] = [900, 0]
+                elif case == "partial":
+                    peer["resolved_casts"][-1]["position"] = None
+                elif case == "different opener":
+                    episode["anchors"][0]["ability"] = 78
+                elif case == "ambiguous opener":
+                    episode["anchors"].append({**episode["anchors"][0], "event": 73})
+                elif case == "different cohort":
+                    episode["status"] = 62
+                elif case == "short life":
+                    peer["map_health"]["2"][-1]["time_ms"] = 100400
+                else:
+                    peer["resolved_casts"][1].update(hit_players=1, hits=[[4, 45]])
+                self.assertFalse(self.apply(peer))
+
     def test_all_clear_party_members_have_to_be_alive_through_the_subject_delay(self):
         for field in ("map_deaths", "map_zero_hp"):
             blocked = {**self.peer, field: [{"player": 4, "time_ms": 20200, "end_ms": 20400}]}

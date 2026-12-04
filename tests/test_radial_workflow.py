@@ -144,7 +144,8 @@ class RadialWorkflowTests(unittest.TestCase):
         for document in (overview, selected):
             self.assertIn('<article class="pull" id="pull-7">', document)
             self.assertIn('<details class="pull" id="pull-8">', document)
-            self.assertIn('<details id="map-8-0" class="mechanic-diagram" open>', document)
+            self.assertIn('<details id="map-8-0" class="mechanic-diagram">', document)
+            self.assertNotIn('class="pull-brief"', document)
         self.assertLess(overview.index('id="pull-7"'), overview.index('id="pull-8"'))
         self.assertLess(selected.index('id="pull-8"'), selected.index('id="pull-7"'))
         out = io.StringIO()

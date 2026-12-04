@@ -87,7 +87,18 @@ def _trajectory(samples: list[Position], start: int, end: int, associated: set[i
     for at, frame in groupby(samples[first:last], key=itemgetter(0)):
         rows = list(frame)
         if len({tuple(row[2]) for row in rows}) > 1:
-            conflicts.append({"time_ms": at, "events": sorted({row[1] for row in rows})})
+            conflict = {"time_ms": at, "events": sorted({row[1] for row in rows})}
+            if for_map:
+                # The replay may draw one of these readings. The disagreement
+                # stays intact and cannot supply a position for fitting.
+                readings = []
+                for row in rows:
+                    reading = {"event": row[1], "position": row[2]}
+                    if isinstance(row, ObservedPosition):
+                        reading.update(event_type=row.event_type, resource_side=row.resource_side)
+                    readings.append(reading)
+                conflict["readings"] = readings
+            conflicts.append(conflict)
             continue
         # If both an associated attack and an independent event record exactly
         # the same position in this frame, cite the independent observation.

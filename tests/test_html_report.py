@@ -191,6 +191,15 @@ class HtmlReportTests(unittest.TestCase):
                          [False, False, True])
         self.assertEqual(targets[callout], (0, 0))
 
+        clear = {**result, "outcome": "clear", "encounter": "Arena", "summary": "Clear.", "deaths": 1}
+        document = render_report("Sample", ReportReview([clear], [], 1), selected_pull=7)
+        elements = ReportElements()
+        elements.feed(document)
+        self.assertEqual([opened for kind, opened in elements.disclosures if kind == "mechanic-diagram"],
+                         [False, False, False])
+        self.assertNotIn('class="pull-brief"', document)
+        self.assertNotIn("<h3>Other mapped mechanics</h3>", document)
+
     def test_tower_callouts_open_the_correct_wave_without_a_peer_comparison(self):
         first = {"time_ms": 2000, "casts": [{"event": 6}, {"event": 7}]}
         second = {"time_ms": 6000, "casts": [{"event": 22}, {"event": 23}]}
@@ -287,7 +296,8 @@ class HtmlReportTests(unittest.TestCase):
                  "comparisons": [], "limitations": [], "wipe_sequence": None, "overlaps": [],
                  "nearby_statuses": [], "nearby_casts": []}
         headline = "Two overlapping casts killed River Vale and Ash <Example>."
-        lines = [BriefEvent(6400, "Ash <Example> lost Countdown during Exposure.")]
+        lines = [BriefEvent(6400, "Ash <Example> lost Countdown during Exposure."),
+                 BriefEvent(7450, "First hit."), BriefEvent(7450, "Second hit.")]
         with patch("raid_analysis.reporting.html_report.pull_brief", side_effect=[(headline, lines), ("", [])]):
             document = render_report("Sample", ReportReview([wipe, clear], [], 2), selected_pull=2,
                                      offline=True)
@@ -308,7 +318,8 @@ class HtmlReportTests(unittest.TestCase):
         self.assertEqual([cell.strip() for cell in elements.grid_rows["pull-4"]],
                          ["Pull 4", "Encounter Another encounter", "Clear", "Deaths 1", "Duration 0:09"])
         self.assertEqual([t for path, summary, t in elements.text_nodes
-                          if path == ("pull-2",) and not summary], ["0:06.400", lines[0].text])
+                          if path == ("pull-2",) and not summary],
+                         ["0:07.450", "First hit.", "0:07.450", "Second hit.", "0:06.400", lines[0].text])
         self.assertIn('<li><span class="clock">0:06.400</span> <span>Ash &lt;Example&gt; lost Countdown '
                       'during Exposure.</span></li>', document)
         timed = [

@@ -70,6 +70,35 @@ class SpatialReportTests(unittest.TestCase):
                         "carriers": [{"player": i, "removal_event": event, "contact_status": "insufficient_positions"}
                                      for i, event in [(1, 30), (2, 37), (3, 38)]]}
 
+    def test_radial_map_uses_nearest_original_and_roster_links_to_its_dot(self):
+        removal = self.frames[2]
+        self.assertEqual(removal["time_ms"], 5000)
+        removal["players"] = [s for s in removal["players"] if s["player"] != 2]
+        removal["position_conflicts"] = [{"player": 2, "time_ms": 4700, "readings": [
+            {"event": 21, "position": [40, 105]}, {"event": 23, "position": [42, 105]}],
+            "following": {"player": 2, "event": 34, "time_ms": 5040, "position": [25, 115]}}]
+        panel = map_frames(mechanic_diagram(self.finding, self.result, 0))[2]
+        dot = only(panel, ".//g[@data-position='nearest']")
+        self.assertEqual((dot.get("data-event"), dot.get("data-time-ms")), ("34", "5040"))
+        self.assertIn("40 ms after snapshot", dot.findtext("title", ""))
+        shown = only(dot, "g[@class='map-replay-only']/circle[@class='map-dot']")
+        original = only(dot, ".//circle[@data-event='34']")
+        self.assertEqual((shown.get("cx"), shown.get("cy")), (original.get("cx"), original.get("cy")))
+        self.assertEqual({s.get("data-event") for s in dot.findall(".//circle[@class='map-sample-point']")},
+                         {"21", "23", "34"})
+        self.assertEqual(only(panel, ".//tr[@data-player='2']//button").get("aria-controls"), dot.get("id"))
+        removal["dead_positions"] = [{"player": 2, "event": 20, "time_ms": 4500, "position": [44, 104],
+                                      "death_event": 24, "death_ms": 4800}]
+        panel = map_frames(mechanic_diagram(self.finding, self.result, 0))[2]
+        self.assertIsNotNone(only(panel, ".//svg/g[@data-player='2']").find("path[@class='map-dead-cross']"))
+        del removal["dead_positions"]
+        # A legacy conflict can lack both the original readings and a following
+        # coordinate. It cannot supply a dot or a working locate action.
+        removal["position_conflicts"] = [{"player": 2, "time_ms": 4700, "events": [21, 23]}]
+        panel = map_frames(mechanic_diagram(self.finding, self.result, 0))[2]
+        self.assertIsNone(panel.find(".//svg/g[@data-player='2']"))
+        self.assertIsNone(panel.find(".//tr[@data-player='2']//button"))
+
     def test_common_equal_axis_scale_and_coincident_samples(self):
         html = mechanic_diagram(self.finding, self.result, 0)
         maps = [ElementTree.fromstring(svg) for svg in re.findall(r"<svg .*?</svg>", html)]
@@ -444,7 +473,10 @@ class SpatialReportTests(unittest.TestCase):
         self.assertEqual(only(svg, "g[@data-player='2']/g[@class='map-log-only']/rect").get("data-cast-events"), "46 47")
         self.assertIsNone(svg.find("g[@data-player='3']/rect"))
         estimate = only(first_dot, "g[@class='map-log-only']")
-        self.assertEqual([g.tag for g in first_dot], ["title", "g"])
+        reference = only(first_dot, "g[@data-position='sample-only']")
+        self.assertEqual((reference.get("data-event"), reference.get("data-time-ms")), ("33", "5500"))
+        self.assertEqual(only(reference, "circle[@class='map-dot']").get("cy"),
+                         only(estimate, "circle[@data-side='before']").get("cy"))
         self.assertIsNone(estimate.find("circle[@class='map-dot']"))
         self.assertEqual(only(estimate, "rect").get("data-kind"), "estimate")
         observed = only(svg, "g[@data-player='2']")
@@ -466,8 +498,8 @@ class SpatialReportTests(unittest.TestCase):
         self.assertEqual([float(chord.attrib[k]) for k in ("y1", "y2")], [start, end])
         self.assertAlmostEqual(float(only(estimate, "rect").attrib["y"]) + 6, (start + end) / 2, delta=.01)
         caption = ElementTree.fromstring(re.findall(r"<figcaption>.*?</figcaption>", html)[-1])
-        self.assertEqual(caption.findtext("p[@class='map-geometry-note']"),
-                         "AoE estimate differs from a cast-time sample. Position unresolved for River.")
+        self.assertEqual(caption.findtext("p[@class='map-geometry-note']"), "AoE estimate differs from a cast-time sample.")
+        self.assertIn("Sample only · River (500 ms before snapshot)", "".join(caption.itertext()))
 
         # A partial packet supports a positive recipient but cannot prove a miss.
         first.update(hit_players=None)
@@ -510,7 +542,9 @@ class SpatialReportTests(unittest.TestCase):
         self.assertEqual(keys["origin-key"], "Watcher")
         self.assertIn("Watcher (actor 4) · Beacon at 0:04.000", html)
         self.assertEqual(keys["aoe-key"], "AoE estimate")
-        self.assertEqual(keys["dodge-key"], "Possible dodge")
+        self.assertEqual(keys["dodge-key"], "Possible dodge · River")
+        self.assertEqual(keys["map-log-only sample-line-key"], "Between samples")
+        self.assertEqual(keys["map-log-only dodge-line-key"], "Estimate to dodge")
         self.assertEqual(keys["disputed-key map-log-only"], "Position mismatch")
         self.assertNotIn("dead-key", keys)
         self.assertNotIn("map-packet-key", keys)
@@ -537,7 +571,7 @@ class SpatialReportTests(unittest.TestCase):
         html = mechanic_diagram(self.finding, self.result, 0)
         caption = ElementTree.fromstring(re.findall(r"<figcaption>.*?</figcaption>", html)[0])
         self.assertEqual(caption.findtext("p"), "Earlier samples differ from the recorded cast outcome.")
-        self.assertEqual(caption.findtext("div/span[@class='dodge-key map-log-only']"), "Possible dodge")
+        self.assertEqual(caption.findtext("div/span[@class='dodge-key map-log-only']"), "Possible dodge · River")
         plot = ElementTree.fromstring(re.findall(r"<svg .*?</svg>", html)[0])
         marker = only(plot, "g[@data-player='1']")
         self.assertIsNone(marker.find("g[@class='map-clearance-point']"))
@@ -585,7 +619,7 @@ class SpatialReportTests(unittest.TestCase):
         self.assertNotIn('data-time-ms="4300"', html)
         self.assertNotIn("map-packet-jump", html)
         self.assertIn("Damage +0.300 s", html)
-        self.assertIn("simultaneous coordinates disagree", html)
+        self.assertNotIn("simultaneous coordinates disagree", html)
 
         # If the receipt shares a genuine milestone, the crosshair belongs to that exact time.
         self.finding["onset_ms"] = 4300
@@ -596,13 +630,12 @@ class SpatialReportTests(unittest.TestCase):
             self.assertEqual((mark.get("data-events"), mark.get("transform")), (event, f"translate({x} 160.00)"))
         captions = [ElementTree.fromstring(s) for s in re.findall(r"<figcaption>.*?</figcaption>", html)]
         self.assertEqual(captions[1].findtext("div/span[@class='map-packet-key map-log-only']"), "Hit sample")
-        self.assertEqual(captions[1].findtext("p"), "Simultaneous position samples disagree.")
-        self.assertNotIn("Simultaneous", captions[0].findtext("p", ""))
+        self.assertTrue(all("position samples disagree" not in "".join(c.itertext()).lower() for c in captions))
         details = [ElementTree.fromstring(s) for s in re.findall(
             r'<div class="map-diagnostics map-log-only">.*?</div>', html)]
         receipt = "".join(details[1].itertext())
         self.assertIn("Damage landed 0.300 s after cast at 0:04.000.", receipt)
-        self.assertIn("simultaneous coordinates disagree across events 12, 14", receipt)
+        self.assertIn("Position samples at 0:04.300 · events 12, 14.", receipt)
         self.assertIsNone(plots[1].find(".//circle[@class='map-dot']"))
         self.assertIsNone(plots[1].find(".//circle[@class='map-aoe']"))
         self.assertNotIn("map-packet-jump", html)

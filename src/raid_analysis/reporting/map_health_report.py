@@ -3,6 +3,7 @@
 from collections import defaultdict
 from html import escape
 
+from ..mechanics.cast_context import primary_casts
 from ..service import Record
 from .time_format import elapsed_clock
 
@@ -124,16 +125,17 @@ def delayed_consequences(finding: Record, result: Record) -> dict[int, list[Reco
     return by_origin
 
 
-def roster_outcomes(frames: list[Record], losses: dict[int, list[Record]]) -> dict[int, list[Record]]:
-    """Keep losses at their established origin and show survived avoidable hits at their cast."""
+def roster_outcomes(frames: list[Record], losses: dict[int, list[Record]], anchor_event: int) -> dict[int, list[Record]]:
+    """Keep causal losses at their origin. Show measured damage for every displayed AoE."""
     by_origin = {origin: list(hits) for origin, hits in losses.items()}
     shown = {h["hit_event"] for hits in losses.values() for h in hits}
     for frame in frames:
-        avoidable = {(cast["event"], hit["event"], hit["player"]) for cast in frame["casts"]
-                     for hit in cast.get("hits", []) if hit.get("avoidable_evidence")}
+        applications = {(cast["event"], hit["event"], hit["player"])
+                        for cast in primary_casts(frame["casts"], anchor_event)
+                        for hit in cast.get("hits", []) if (hit.get("amount") or 0) > 0}
         for outcome in frame.get("health_outcomes", []):
             cast, event = outcome["cast_event"], outcome["hit_event"]
-            if (cast, event, outcome["player"]) in avoidable and event not in shown:
+            if (cast, event, outcome["player"]) in applications and event not in shown:
                 by_origin.setdefault(cast, []).append(outcome)
                 shown.add(event)
     return by_origin

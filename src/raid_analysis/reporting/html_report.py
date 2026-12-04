@@ -8,6 +8,7 @@ from html import escape
 from importlib.resources import files
 
 from ..service import Record, ReportReview
+from .avoidable_report import avoidable_diagram
 from .brief import BriefEvent, pull_brief
 from .encounter_history import history_lines
 from .exports import REPORT_PROLOGUE
@@ -40,7 +41,9 @@ def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[B
     """List maps by their displayed timestamps and link each callout to its original frame."""
     matches: dict[BriefEvent, dict[int, int]] = {}
     radial = result.get("radial_findings", [])
-    findings = [*radial, *result.get("tower_maps", [])]
+    towers = result.get("tower_maps", [])
+    area_start = len(radial) + len(towers)
+    findings = [*radial, *towers, *result.get("avoidable_maps", [])]
     callouts = frozenset((e.time_ms, e.source_event) for e in brief if e.source_event is not None)
     available = []
     for index, finding in enumerate(findings):
@@ -49,9 +52,13 @@ def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[B
         if steps:
             available.append(index)
         for step, frame in steps.items():
-            sources = frame_events(frame)
+            sources = {(frame["time_ms"], source) for source in frame_events(frame)}
+            if index >= area_start:
+                # The callout can give the time HP dropped while the map shows
+                # the earlier cast snapshot. Only its linked packet can navigate here.
+                sources.update((h.get("time_ms"), h["event"]) for c in frame["casts"] for h in c["hits"])
             for event in brief:
-                if event.time_ms == frame["time_ms"] and event.source_event in sources:
+                if (event.time_ms, event.source_event) in sources:
                     matches.setdefault(event, {})[index] = step
     if not available:
         return "", {}
@@ -70,10 +77,12 @@ def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[B
     has_wipe_finding = result.get("outcome") == "wipe" and (
         brief or result.get("wipe_sequence") or result.get("root_cause")
         or result.get("terminal_event") or result.get("wipe_called"))
-    if featured is None and not has_wipe_finding:
+    if result.get("outcome") == "clear":
+        featured = None
+    elif featured is None and not has_wipe_finding:
         featured = available[0]
     diagrams = []
-    if featured is None:
+    if featured is None and has_wipe_finding:
         diagrams.append("<h3>Other mapped mechanics</h3>")
     # Keep the original indices in map IDs so links still identify the same occurrence.
     for index in sorted(available, key=lambda i: findings[i]["anchor"]["time_ms"], reverse=True):
@@ -81,9 +90,13 @@ def _pull_diagrams(result: Record, brief: list[BriefEvent]) -> tuple[str, dict[B
         if index < len(radial):
             diagram = mechanic_diagram(findings[index], result, index, focus_event=focus_event,
                                       callouts=callouts, initially_open=index == featured)
-        else:
+        elif index < area_start:
             diagram = tower_diagram(findings[index], result, index, focus_event=focus_event,
                                     initially_open=index == featured)
+        else:
+            step = next((s for i, s in targets.values() if i == index), None)
+            diagram = avoidable_diagram(findings[index], result, index, focus_step=step,
+                                        initially_open=index == featured)
         diagrams.append(diagram)
     return "".join(diagrams), targets
 
@@ -111,7 +124,8 @@ def _pull(result: Record) -> str:
     deaths = result["deaths"]
     deaths_label = str(int(deaths)) if deaths is not None else "Unknown"
     diagrams, targets = _pull_diagrams(result, lines)
-    points = "".join(_brief_row(result, event, targets.get(event)) for event in lines)
+    newest_first = sorted(lines, key=lambda event: event.time_ms, reverse=True)
+    points = "".join(_brief_row(result, event, targets.get(event)) for event in newest_first)
     brief = f'<ul class="pull-brief" role="list">{points}</ul>' if points else ""
     contents = brief + diagrams
     if history := result.get("encounter_history"):

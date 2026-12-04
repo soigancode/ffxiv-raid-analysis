@@ -275,7 +275,9 @@ class RadialEvidenceTests(unittest.TestCase):
         self.assertEqual(result["map_positions"], {
             "1": [{"time_ms": 80, "event": 4, "position": [-8, 1],
                    "event_type": "position", "resource_side": "source", "tick": False},
-                  {"time_ms": 1700, "events": [10, 11]},
+                  {"time_ms": 1700, "events": [10, 11], "readings": [
+                      {"event": 10, "position": [12, 13], "event_type": "movement", "resource_side": "source"},
+                      {"event": 11, "position": [15, 14], "event_type": "movement", "resource_side": "source"}]},
                   {"time_ms": 1880, "event": 12, "position": [20, 30],
                    "event_type": "calculatedheal", "resource_side": "target", "tick": True},
                   {"time_ms": 1890, "event": 16, "position": [9, 10],

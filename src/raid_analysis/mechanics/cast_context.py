@@ -129,6 +129,10 @@ def resolved_casts(rows: list[Row], players: set[int], enemies: set[int]) -> lis
                     "ability": ability, "packet": packet, "target": event.get("targetID"),
                     "position": coordinates(event.get("sourceResources")), "hits": [],
                     "hit_players": 0 if players and type(packet) is int else None}
+            resources = event.get("sourceResources")
+            facing = resources.get("facing") if isinstance(resources, dict) else None
+            if (type(facing) is int or type(facing) is float) and isfinite(facing):
+                cast["facing"] = facing
             casts.append(cast)
             if type(packet) is int:
                 by_packet[source, ability, packet].append(cast)

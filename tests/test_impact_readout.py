@@ -210,12 +210,20 @@ class ConsequenceTests(unittest.TestCase):
 
         changes, control = cast_display()
         survived = [("1", "21", "23", "+0.000s", "90% → 75%"), ("1", "22", "27", "+0.375s", "60% → 30%")]
-        self.assertEqual(changes, survived)
+        measured = [*survived, ("2", "22", "28", "+0.500s", "100% → 90%")]
+        self.assertEqual(changes, measured)
         self.assertIn('class="map-avoidable-mark"', control)
         self.assertNotIn('class="map-warning-mark"', control)
         self.assertNotIn("lethal", control)
         self.assertNotIn("killed", control)
 
+        evidence = [application.pop("avoidable_evidence") for application in (immediate, delayed)]
+        changes, control = cast_display()
+        self.assertEqual(changes, measured)
+        self.assertNotIn('class="map-avoidable-mark"', control)
+
+        for application, refs in zip((immediate, delayed), evidence):
+            application["avoidable_evidence"] = refs
         routine.update(death_event=29, amount=8000)
         other_hp.update(death_event=29, death_ms=2600, after=sample(2500, 28, 0))
         changes, control = cast_display()

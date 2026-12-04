@@ -5,17 +5,20 @@ from collections.abc import Iterable
 from typing import Any
 
 from .mechanics.actor_context import peer_cast_sources
+from .mechanics.area_map import area_maps, area_sequences, comparison_sequences, opening_avoidable_losses
 from .mechanics.boss_positions import BossPositions
 from .mechanics.cast_avoidance import attach_avoidable_hits, clear_cast_groups
-from .mechanics.cast_context import coordinates, nearby_casts, nearby_statuses, resolved_casts
+from .mechanics.cast_context import CONTEXT_MS, coordinates, nearby_casts, nearby_statuses, resolved_casts
 from .mechanics.cast_positions import cast_snapshot_positions
 from .mechanics.cast_predecessor import comparison_casts, positioned_waves
 from .mechanics.cast_reach import attach_cast_reaches, cast_reach_samples
 from .mechanics.closing_attack import closing_attack
+from .mechanics.directional_shapes import directional_samples
 from .mechanics.life_state import death_intervals
 from .mechanics.map_health import health_reading, map_health_history
 from .mechanics.overlap import compatible_peers, overlap_findings
 from .mechanics.packet_evidence import attack_packets
+from .mechanics.radial_cast_shapes import radial_samples
 from .mechanics.radial_effects import map_effect_intervals
 from .mechanics.radial_evidence import ObservedPosition, Position, map_position_history, party_map_windows, radial_episodes
 from .mechanics.radial_model import radial_findings
@@ -31,8 +34,8 @@ CORROBORATION_WINDOW_MS = 5_000
 TERMINAL_WINDOW_MS = 5_000
 LOSS_SEQUENCE_GAP_MS = 30_000
 HEAL_CONTEXT_MS = 5_000
-ENGINE_VERSION = "34"
-OBSERVATION_VERSION = "27"
+ENGINE_VERSION = "39"
+OBSERVATION_VERSION = "30"
 
 Record = dict[str, Any]
 
@@ -259,21 +262,32 @@ def _extract_events(
     intervals = death_intervals(rows, players, positions)
     families = paired_tower_candidates(casts)
     paired_times, health_times = tower_frame_times(casts, players, families)
+    sequences = area_sequences(casts, abilities)
+    area_times = {c["time_ms"] for seq in sequences for wave in seq for c in wave}
+    area_hits = {t for seq in sequences for wave in seq for c in wave for t in c.get("hit_times_ms", {}).values()}
+    map_times = tuple(sorted(set(paired_times) | area_times))
     health_windows = [*windows, *((at, at) for at in health_times)]
+    # Keep HP across each volley and through damage application on a comparable
+    # clear. Damage and geometry retain their own original timestamps.
+    for seq in sequences:
+        health_windows.append((seq[0][0]["time_ms"], seq[-1][-1]["time_ms"] + CONTEXT_MS))
+    health_windows.extend((at, at) for at in area_hits)
     map_health, zero_hp = map_health_history(health, health_windows, intervals, positions)
-    snapshots = cast_snapshot_positions(rows, positions, casts, health, intervals, paired_times)
+    snapshots = cast_snapshot_positions(rows, positions, casts, health, intervals, map_times)
     hit_samples, miss_samples, stationary_samples = cast_reach_samples(rows, casts, snapshots)
     return {
         "resolved_casts": casts,
         "tower_radius_samples": tower_radius_samples(families, players, snapshots),
+        "directional_samples": directional_samples(casts, snapshots, sequences),
+        "radial_samples": radial_samples(casts, snapshots),
         "cast_hit_samples": hit_samples,
         "cast_miss_samples": miss_samples,
         "cast_stationary_samples": stationary_samples,
         "status_applications": status_applications,
         "attack_packets": packets,
         "radial_episodes": episodes,
-        "map_positions": map_position_history(positions, players, windows, paired_times),
-        "map_boss": bosses.frames(paired_times),
+        "map_positions": map_position_history(positions, players, windows, map_times),
+        "map_boss": bosses.frames(map_times),
         "map_health": map_health,
         "map_zero_hp": zero_hp,
         "map_effect_intervals": map_effect_intervals(rows, episodes, names, players),
@@ -373,11 +387,18 @@ def learn(observations: Iterable[Record]) -> Record:
     radial_pulls = []
     reach_pulls = []
     cast_pulls = []
+    area_pulls = []
     for key, obs in sorted(pulls.items()):
         source = {"report_code": key[0], "fight_id": key[1], "start_epoch_ms": obs["start_epoch_ms"],
                   "outcome": obs["outcome"]}
         reach_fields = ("cast_hit_samples", "cast_miss_samples", "cast_stationary_samples")
         if obs.get("classified_roster"):
+            area_controls = comparison_sequences(obs)
+            if area_controls or obs.get("directional_samples") or obs.get("radial_samples"):
+                area_pulls.append({**source, **{k: obs[k] for k in (
+                    "encounter_id", "difficulty", "has_echo", "party_size", "players")},
+                    "directional_samples": obs.get("directional_samples", []),
+                    "radial_samples": obs.get("radial_samples", []), "area_controls": area_controls})
             waves = list(positioned_waves(obs.get("resolved_casts", [])))
             larger_waves = [{k: wave[0][k] for k in ("source", "ability", "event")} for wave in waves
                             if len(wave) > 2 and not any(c.get("roster_evidence") for c in wave)]
@@ -419,7 +440,7 @@ def learn(observations: Iterable[Record]) -> Record:
 
     return {"pull_count": len({obs["start_epoch_ms"] for obs in pulls.values()}),
             "abilities": abilities, "overlap_pulls": overlap_pulls, "radial_pulls": radial_pulls,
-            "reach_pulls": reach_pulls, "cast_pulls": cast_pulls}
+            "reach_pulls": reach_pulls, "cast_pulls": cast_pulls, "area_pulls": area_pulls}
 
 
 def _reference(pull: Record, event: int) -> str:
@@ -879,6 +900,9 @@ def analyse(observation: Record, knowledge: Record) -> Record:
     circles = radial_findings(obs, knowledge.get("radial_pulls", []))
     attach_cast_reaches(circles, obs, knowledge.get("reach_pulls", []))
     attach_avoidable_hits(circles, obs, knowledge.get("reach_pulls", []))
+    areas = area_maps(obs, knowledge.get("area_pulls", ()))
+    if sequence and (losses := opening_avoidable_losses(areas, closing)):
+        sequence["opening_avoidable_losses"] = losses
     return {
         "outcome": outcome, "summary": summary,
         "deaths": len(obs["death_events"]) if obs["players"] is not None else None,
@@ -890,6 +914,7 @@ def analyse(observation: Record, knowledge: Record) -> Record:
         "nearby_statuses": statuses,
         "radial_findings": circles,
         "tower_maps": towers,
+        "avoidable_maps": areas,
         "map_deaths": obs.get("map_deaths", []),
         "comparisons": _comparisons(obs, knowledge), "limitations": limitations,
     }

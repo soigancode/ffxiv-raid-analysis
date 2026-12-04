@@ -1,7 +1,7 @@
 """Draw a fitted radial front and the spatial evidence for each observed moment."""
 
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from html import escape
 from math import dist
 
@@ -13,8 +13,9 @@ from .cast_clearance import Clearance, cast_clearance
 from .contact_replay import ContactPoint, Point
 from .job_colours import PARTY_ROLE_ORDER, job_colour, job_role
 from .map_geometry import MapGeometry, OutcomeRegion, frame_events, mechanic_steps, selectable_cast_events
-from .map_parts import dead_player, diagram_shell, player_dot, scale_bar, step_control
+from .map_parts import LOG_UNITS_PER_YALM, dead_player, diagram_shell, dodge_label, player_dot, position_line_legend, scale_bar, step_control
 from .map_health_report import consequence_row, delayed_consequences, health_cell, roster_outcomes
+from .party_plot import nearest_player, sample_timing
 from .map_hit_report import hit_readout, packet_markers
 from .report_icon import job_label
 from .time_format import elapsed_clock
@@ -50,6 +51,8 @@ def _centre_reading(sample: Record | None, frame: Record, anchor: Record) -> str
     if sample is None:
         return "Centre unknown at resolution."
     age = frame["time_ms"] - sample["time_ms"]
+    if age < 0:
+        return f"Centre sampled {-age:,} ms later."
     if age:
         return f"Last centre sample {age:,} ms earlier."
     if frame["radius"] is None:
@@ -69,6 +72,8 @@ def _contact_reading(contact: ContactPoint) -> str:
         return "Contact at sampled centre."
     if contact.method == "interpolated":
         return "Contact centre estimated from surrounding position samples."
+    if contact.method == "nearest_bearing":
+        return "Contact centre estimated along the direction of the closest sample."
     return "Contact centre estimated along last known direction."
 
 
@@ -203,8 +208,9 @@ class _Diagram:
             self.deaths_by_player[death["player"]].append(death)
         self.outcome_regions = {}
         self.clearances: dict[tuple[int, int, bool], Clearance] = {}
+        self.sample_only: dict[int, dict[int, Record]] = {}
         self.losses = delayed_consequences(finding, result)
-        self.roster_hits = roster_outcomes(finding["map_frames"], self.losses)
+        self.roster_hits = roster_outcomes(finding["map_frames"], self.losses, self.anchor["event"])
         self.linked_events = callouts | frozenset(
             (f["time_ms"], c["event"]) for f in finding["map_frames"] for c in f["casts"]
             if c["event"] in self.roster_hits)
@@ -215,17 +221,29 @@ class _Diagram:
             dead = {p for p, spans in self.deaths_by_player.items()
                     if any(d["time_ms"] <= at and (d["end_ms"] is None or at < d["end_ms"]) for d in spans)}
             self.outcome_regions[at] = self.geometry.outcome_regions(frame, dead)
+            self.sample_only[at] = {}
             if at in self.geometry.disputed_frames:
-                for sample in frame["players"]:
+                following = {s["player"]: s for s in frame.get("next_positions", [])}
+                disputed = {p for c in self.geometry.checks[at] for p in c.replay.conflicting_players}
+                for sample in self.geometry.player_samples(frame).values():
                     player = sample["player"]
                     if sample["time_ms"] == at or player in dead:
+                        continue
+                    if self.geometry.choices[at].get(player):
+                        if player in disputed:
+                            self.sample_only[at][player] = sample
                         continue
                     for replay in (False, True):
                         replayed = self.geometry.replay_position(at, player) if replay else None
                         centre = self.geometry.point(replayed or sample["position"])
-                        alternative = cast_clearance(self.geometry, frame, player, centre, replay=replay)
+                        alternative = cast_clearance(self.geometry, frame, player, centre, replay=replay,
+                                                     carrier=self.carriers.get(player))
                         if alternative:
                             self.clearances[at, player, replay] = alternative
+                    dodge = self.clearances.get((at, player, True))
+                    if player in disputed and (not dodge or dodge.point is None):
+                        self.sample_only[at][player] = min((sample, following.get(player, sample)),
+                                                          key=lambda s: abs(s["time_ms"] - at))
         self.viewport = self.geometry.viewport(self.steps.values(), (c.point for c in self.clearances.values() if c.point))
 
     def _roster_status(self, carrier: Record | None, at: int) -> str:
@@ -261,22 +279,37 @@ class _Diagram:
 
     def _position_note(self, frame: Record) -> str:
         at = frame["time_ms"]
-        ages = [at - s["time_ms"] for s in frame["players"]]
+        samples = self.geometry.player_samples(frame)
+        ages = [at - s["time_ms"] for s in samples.values()]
         if not ages:
             return ""
         direct = ages.count(0)
-        earlier = [age for age in ages if age > 0]
         log = [f"{direct} at frame time"] if direct else []
-        if earlier:
-            low, high = min(earlier), max(earlier)
+        for side, offsets in (("earlier", [age for age in ages if age > 0]), ("later", [-age for age in ages if age < 0])):
+            if not offsets:
+                continue
+            low, high = min(offsets), max(offsets)
             span = f"{low / 1000:.3f}" if low == high else f"{low / 1000:.3f}–{high / 1000:.3f}"
-            log.append(f"{len(earlier)} from {span} s earlier")
-        contacts = {p for p, c in self.geometry.replay[at].contacts.items() if c.estimated}
-        between = len(self.geometry.interpolated[at].keys() - contacts)
-        held = len(earlier) - between - len(contacts)
-        counts = [(direct, "at frame time"), (between, "interpolated"),
-                  (len(contacts), "at reconstructed contact"), (held, "last known")]
-        replay = ", ".join(f"{n} {label}" for n, label in counts if n)
+            log.append(f"{len(offsets)} from {span} s {side}")
+        counts = Counter()
+        for player, sample in samples.items():
+            if player in self.sample_only[at]:
+                counts["sample only"] += 1
+            elif (dodge := self.clearances.get((at, player, True))) and dodge.point is not None:
+                counts["at a possible dodge"] += 1
+            elif sample["time_ms"] == at:
+                counts["at frame time"] += 1
+            elif player in self.geometry.replay[at].contacts:
+                counts["at reconstructed contact"] += 1
+            elif self.geometry.choices[at].get(player):
+                counts["at the nearest sample"] += 1
+            elif player in self.geometry.interpolated[at]:
+                counts["interpolated"] += 1
+            else:
+                counts["last known"] += 1
+        order = ("at frame time", "interpolated", "at reconstructed contact", "at a possible dodge",
+                 "at the nearest sample", "last known", "sample only")
+        replay = ", ".join(f"{counts[label]} {label}" for label in order if counts[label])
         return (f'<p class="map-note">Player positions · {replay}.</p>'
                 f'<p class="map-note">Logged positions · {", ".join(log)}.</p>')
 
@@ -338,10 +371,16 @@ class _Diagram:
             x, y = replayed if from_replay else held
             dx, dy = dodge.point
             offset = dist((x, y), (dx, dy)) / self.geometry.scale
-            title = escape(f'{player_label(player, self.names)} · possible dodge · '
-                           f'about {offset:.0f} log units from this estimate to clear the fitted rims')
+            if dodge.sample_events:
+                origin = "interpolation" if from_replay else "last sample"
+                detail = f'{offset / LOG_UNITS_PER_YALM:.2f} yalms from the {origin} along the segment between samples'
+            else:
+                detail = f'about {offset:.0f} log units from this estimate to clear the fitted rims'
+            title = escape(f'{player_label(player, self.names)} · possible dodge · {detail}')
             refs = " ".join(str(e) for e in dodge.events)
-            marker = (f'<g class="map-clearance-point" data-cast-events="{refs}"><title>{title}</title>'
+            sources_attr = (' data-sample-events="' + " ".join(map(str, dodge.sample_events)) + '"'
+                            if dodge.sample_events else "")
+            marker = (f'<g class="map-clearance-point" data-cast-events="{refs}"{sources_attr}><title>{title}</title>'
                       f'{player_dot(dx, dy, resolving)}</g>')
             sources += f'<line class="map-clearance-line" x1="{x:.2f}" y1="{y:.2f}" x2="{dx:.2f}" y2="{dy:.2f}"/>'
             if from_replay:
@@ -351,6 +390,12 @@ class _Diagram:
                     sources += _conflict_square(held, "held", held_events)
                 sources += marker
         normal = "" if replay_events else f'<g class="map-replay-only">{player_dot(*replayed, resolving)}</g>'
+        if reference := self.sample_only[at].get(player):
+            when = reference["time_ms"]
+            detail = f'Sample only · {_clock(when)} ({sample_timing(when, at)}) · event {reference["event"]}'
+            normal = (f'<g class="map-replay-only" data-position="sample-only" data-time-ms="{when}" '
+                      f'data-event="{int(reference["event"])}"><title>{escape(detail)}</title>'
+                      f'{player_dot(*self.geometry.point(reference["position"]), resolving)}</g>')
         return f'{normal}<g class="map-log-only">{sources}</g>{shared}'
 
     def _player(self, sample: Record, frame: Record, ending: set[int], panel_id: str) -> str:
@@ -426,8 +471,18 @@ class _Diagram:
         for sample in frame.get("dead_positions", []):
             parts.append(dead_player(sample, panel_id, self.geometry.point(sample["position"]),
                                      player_label(sample["player"], self.names), self.jobs.get(sample["player"])))
-        for sample in sorted(frame["players"], key=lambda s: s["player"] in ending):
-            parts.append(self._player(sample, frame, ending, panel_id))
+        at = frame["time_ms"]
+        for sample in sorted(self.geometry.player_samples(frame).values(), key=lambda s: s["player"] in ending):
+            player = sample["player"]
+            if choices := self.geometry.choices[at].get(player):
+                reference = player in self.sample_only[at]
+                contact = self.geometry.replay[at].contacts.get(player)
+                marker, _ = nearest_player(choices, player, at, panel_id, self.geometry.point,
+                                           player_label(player, self.names), self.jobs.get(player), player in ending,
+                                           contact=contact.position if contact and not reference else None, sample_only=reference)
+                parts.append(marker)
+            else:
+                parts.append(self._player(sample, frame, ending, panel_id))
         parts.append(packet_markers(self.geometry, frame["time_ms"], panel_id, self.names, self.jobs))
         # Paint the continuous replay edge through the resolving dot, including its interior.
         radius = self.geometry.replay[frame["time_ms"]].radius
@@ -511,7 +566,7 @@ class _Diagram:
             return "0% HP"
         return "closing loss"
 
-    def _figure_caption(self, frame: Record, ending: set[int]) -> str:
+    def _figure_caption(self, frame: Record, ending: set[int], plot: str) -> str:
         at = frame["time_ms"]
         checks = self.geometry.checks[at]
         who = enemy_label(self.anchor["source"], self.enemies, disambiguate=False)
@@ -527,7 +582,7 @@ class _Diagram:
             keys.append(("front-key map-replay-only", "Expanding ring"))
         if frame["radius"] is not None:
             keys.append(("front-key map-log-only", "Fitted ring"))
-        if any(s["player"] in ending for s in frame["players"]):
+        if self.geometry.player_samples(frame).keys() & ending:
             keys.append(("ending-key", "Debuff ended"))
         if frame.get("dead_positions"):
             keys.append(("dead-key", "Dead"))
@@ -540,29 +595,32 @@ class _Diagram:
         dodges = {replay: {p for p in earlier if (alt := self.clearances.get((at, p, replay))) and alt.point is not None}
                   for replay in (True, False)}
         if dodges[True]:
-            keys.append(("dodge-key", "Possible dodge"))
-        elif dodges[False]:
-            keys.append(("dodge-key map-log-only", "Possible dodge"))
+            keys.append(("dodge-key", dodge_label(dodges[True], self.short_names)))
+        if log_only := dodges[False] - dodges[True]:
+            keys.append(("dodge-key map-log-only", dodge_label(log_only, self.short_names)))
+        for player, sample in self.sample_only[at].items():
+            who = player_label(player, self.short_names)
+            keys.append(("sample-only-key map-replay-only", f'Sample only · {who} ({sample_timing(sample["time_ms"], at)})'))
         conflicting = any(c.replay.disputed or c.logged.disputed for c in checks)
         if conflicting:
             keys.append(("disputed-key map-log-only", "Position mismatch"))
         legend = "".join(f'<span class="{style}">{escape(label)}</span>' for style, label in keys)
+        legend += position_line_legend(plot)
         notes = []
         if conflicting:
             if any("cast_time" in c.position_sources for c in checks):
                 notes.append("AoE estimate differs from a cast-time sample.")
+            elif any(c.comparison_disputed for c in checks) and any(
+                    self.clearances[at, p, True].sample_events for p in dodges[True]):
+                notes.append("AoE radius estimates disagree.")
             elif any(c.replay.disputed for c in checks):
                 notes.append("Estimated positions differ from the recorded cast outcome.")
+            elif any("nearest" in c.position_sources for c in checks):
+                notes.append("Sampled positions differ from the recorded cast outcome.")
             else:
                 notes.append("Earlier samples differ from the recorded cast outcome.")
-            missing = earlier.intersection(p for c in checks for p in c.replay.conflicting_players) - dodges[True]
-            if missing:
-                short = self.short_names
-                notes.append(f'Position unresolved for {", ".join(player_label(p, short) for p in sorted(missing))}.')
         elif any(c.comparison_disputed for c in checks):
             notes.append("Comparison pulls disagree on AoE reach.")
-        if at in self.geometry.packet_conflicts:
-            notes.append("Simultaneous position samples disagree.")
         if any(not c.get("footprint") for c in primary_casts(frame["casts"], self.anchor["event"])):
             notes.append("AoE reach unknown.")
         if self.geometry.replay[at].issue:
@@ -573,7 +631,7 @@ class _Diagram:
     def _cast_readout(self, frame: Record) -> str:
         names = self.short_names
         summaries, warnings, comparison_notes, edge_notes = [], [], [], []
-        measured = {s["player"] for s in frame["players"] if s["time_ms"] == frame["time_ms"]}
+        measured = {p for p, s in self.geometry.player_samples(frame).items() if s["time_ms"] == frame["time_ms"]}
         following = {s["player"]: s for s in frame.get("next_positions", [])}
         peers_reported = set()
         for check in self.geometry.checks[frame["time_ms"]]:
@@ -598,7 +656,8 @@ class _Diagram:
                 instance = cast.get("instance")
                 label += f" #{instance}" if instance is not None else f' · cast event {cast["event"]}'
             both = check.replay == check.logged
-            views = [("", check.replay)] if both else [("Replay", check.replay), ("Last sample", check.logged)]
+            logged_label = "Log sample" if "nearest" in check.position_sources else "Last sample"
+            views = [("", check.replay)] if both else [("Replay", check.replay), (logged_label, check.logged)]
             for view, positions in views:
                 prefix = f"{view} · " if view else ""
                 groups = []
@@ -656,7 +715,7 @@ class _Diagram:
 
     def _roster(self, frame: Record, ending: set[int], panel_id: str) -> tuple[str, list[str]]:
         at = frame["time_ms"]
-        samples = {s["player"]: s for s in frame["players"]}
+        samples = self.geometry.player_samples(frame)
         dead_positions = {s["player"]: s for s in frame.get("dead_positions", [])}
         zeros = {z["player"] for z in frame.get("zero_hp", [])}
         health = {s["player"]: s for s in (*frame.get("health_last_known", []), *frame.get("health", []))}
@@ -682,7 +741,7 @@ class _Diagram:
             role = job_role(job)
             death = next((d for d in reversed(self.deaths_by_player[player]) if d["time_ms"] <= at), None)
             dead = death is not None and (death["end_ms"] is None or at < death["end_ms"])
-            down = dead or player in zeros
+            down = dead or player in zeros or player in dead_positions or player in frame.get("dead_players", [])
             job_state = f"{job_name} · Dead" if down else job_name
             resolving = player in ending and not down
             state = " ending" if resolving else ""
@@ -693,11 +752,13 @@ class _Diagram:
             label = (f'<span class="map-swatch" aria-hidden="true"></span>'
                      f'<span class="map-name">{escape(name)}</span> <small class="map-job">{escape(job_name)}</small>')
             status = "Dead" if down else self._roster_status(carrier, at)
-            sample = dead_positions.get(player) if down else samples.get(player)
+            sample = dead_positions.get(player) if down else self.sample_only[at].get(player, samples.get(player))
             outcome = _outcome_description(self.outcome_regions[at], player)
             if sample is not None:
                 if down:
                     description = f"Locate {name} · {job_state} · last sampled at {_clock(sample['time_ms'])}"
+                elif player in self.sample_only[at] or self.geometry.choices[at].get(player):
+                    description = f"Locate {name} · {job_state} · sampled at {_clock(sample['time_ms'])} ({sample_timing(sample['time_ms'], at)})"
                 else:
                     description = "Locate " + _sample_label(name, job_name, sample["time_ms"], at, resolving)
                     for replay in (True, False):
@@ -705,7 +766,7 @@ class _Diagram:
                         if dodge and dodge.point is not None:
                             description += " · possible dodge" if replay else " · possible dodge in Show log positions"
                             break
-                if not down and player in following:
+                if not down and player in following and following[player]["time_ms"] != sample["time_ms"]:
                     description += f" · next sample at {_clock(following[player]['time_ms'])}"
                 target = f"{panel_id}-player-{int(player)}"
             elif player in self.geometry.packet_positions[at]:
@@ -790,11 +851,12 @@ class _Diagram:
         if issue:
             notes.append(f'<p class="map-note">{escape(issue)}</p>')
         packets = hit_readout(frame, self.geometry, self.anchor["event"], self.short_names)
+        plot = self.plot(frame, ending, panel_id)
         return (f'<div class="map-frame" id="{panel_id}" role="group" tabindex="-1" aria-labelledby="{panel_id}-moment" '
                 f'data-index="{index}" data-time-ms="{int(at)}">'
-                f'<figure class="map-arena">{self.plot(frame, ending, panel_id)}<div class="map-readout">'
+                f'<figure class="map-arena">{plot}<div class="map-readout">'
                 f'<p class="map-moment" id="{panel_id}-moment"><span class="clock">{_clock(at)}</span> {escape(caption)}</p>'
-                f'{roster}</div>{self._figure_caption(frame, ending)}</figure>'
+                f'{roster}</div>{self._figure_caption(frame, ending, plot)}</figure>'
                 f'<div class="map-diagnostics map-log-only">{packets}{self._cast_readout(frame)}'
                 f'{self._position_note(frame)}{"".join(notes)}</div></div>')
 
@@ -848,14 +910,14 @@ def mechanic_diagram(finding: Record, result: Record, index: int, focus_event: i
 
 def diagram_styles(results: list[Record]) -> str:
     """Share time-step and roster selectors across the offline document."""
-    kinds = ("radial_findings", "tower_maps")
+    kinds = ("radial_findings", "tower_maps", "avoidable_maps")
     findings = [f for r in results for kind in kinds for f in r.get(kind, []) if f.get("map_frames")]
     steps = max((len(f["map_frames"]) for f in findings), default=0)
     rules = [f'.mechanic-diagram:has(.map-time[value="{i}"]:checked) > .map-frame[data-index="{i}"] '
              '{ display: grid; }' for i in range(steps)]
     players = {int(c["player"]) for f in findings for c in f.get("carriers", [])}
     players.update(p for r in results if any(r.get(kind) for kind in kinds) for p in r.get("player_jobs", {}))
-    players.update(s["player"] for r in results for f in r.get("tower_maps", []) for frame in f["map_frames"]
+    players.update(s["player"] for f in findings for frame in f["map_frames"]
                    for key in ("players", "dead_positions") for s in frame.get(key, []))
     for player in sorted(players):
         button = f'.map-member[data-player="{player}"] button'

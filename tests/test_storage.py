@@ -158,7 +158,7 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(db.pulls(), [])
 
     def test_clear_archives_previous_observations_without_their_original_pages(self):
-        for version in ("23", "24", "25"):
+        for version in ("23", "24", "25", "26", "27", "28", "29"):
             with self.subTest(version=version), Store(":memory:") as db:
                 report, fight = publish_cast(db, "Prior")
                 db._db.execute("UPDATE observations SET payload=json_set(payload, '$.observation_version', ?)",

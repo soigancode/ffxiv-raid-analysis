@@ -38,11 +38,6 @@ def _relative_position(point: list[float], cast: Record, geometry: MapGeometry) 
     return "in the edge band" if outer.contains(centre, inclusive=False) else "outside the rim"
 
 
-def conflict_evidence(record: Record) -> str:
-    refs = record.get("conflicting_position_events")
-    return f' · simultaneous coordinates disagree across events {", ".join(map(str, refs))}' if refs else ""
-
-
 def hit_readout(frame: Record, geometry: MapGeometry, anchor: int, names: dict[int, str]) -> str:
     at = frame["time_ms"]
     rows = []
@@ -66,15 +61,14 @@ def hit_readout(frame: Record, geometry: MapGeometry, anchor: int, names: dict[i
                 later = f'Damage +{(applied - at) / 1000:.3f} s'
                 where = _relative_position(point, cast, geometry) if point else "no target coordinate"
                 detail += f' · {later} · {where}'
-            if calculated.get("conflicting_position_events") or hit.get("conflicting_position_events"):
-                detail += " · simultaneous coordinates disagree"
             rows.append(f'<p class="map-packet-reading" data-hit-event="{int(hit["event"])}">{detail}.</p>')
     origins = {r["cast_time_ms"] for r in frame.get("damage_receipts", []) if r["cast_time_ms"] != at}
     for time in sorted(origins):
         rows.append(f'<p class="map-packet-reading">Damage landed {(at - time) / 1000:.3f} s '
                     f'after cast at {elapsed_clock(time, precise=True)}.</p>')
     for r in frame.get("damage_receipts", []):
-        if refs := conflict_evidence(r):
-            name = player_label(r["player"], names)
-            rows.append(f'<p class="map-warning">{escape(name + refs)}. The crosshair shows this packet’s reading.</p>')
+        if refs := r.get("conflicting_position_events"):
+            events = ", ".join(str(int(ref)) for ref in refs)
+            rows.append(f'<p class="map-packet-reading">Position samples at {elapsed_clock(at, precise=True)}'
+                        f' · events {events}.</p>')
     return "".join(rows)
